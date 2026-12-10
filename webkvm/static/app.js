@@ -270,6 +270,147 @@ function restoreAudioOnGesture() {
   document.addEventListener('keydown', once, true);
 }
 
+// ---------- 麥克風 (getUserMedia → AudioWorklet → WebCodecs Opus → WebSocket) ----------
+
+const MIC_BITRATE = 64000;
+const MIC_FRAMES = 960; // 每次交給編碼器的取樣數（48 kHz 下 20 ms）
+const MIC_WORKLET = `
+class Tap extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Float32Array(${MIC_FRAMES}); this.n = 0; }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    for (let i = 0; ch && i < ch.length;) {
+      const k = Math.min(ch.length - i, this.buf.length - this.n);
+      this.buf.set(ch.subarray(i, i + k), this.n);
+      this.n += k;
+      i += k;
+      if (this.n === this.buf.length) {
+        this.port.postMessage(this.buf, [this.buf.buffer]);
+        this.buf = new Float32Array(${MIC_FRAMES});
+        this.n = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('webkvm-mic', Tap);`;
+
+let mic = null; // { ws, stream, ctx, enc }
+
+function setMicButton(on) {
+  const btn = $('#btn-mic');
+  btn.textContent = on ? '麥克風：開' : '麥克風：關';
+  btn.setAttribute('aria-pressed', String(on));
+}
+
+// 可重複呼叫：startMic 被取消時，非同步步驟之後才建立的資源也要靠它釋放
+function releaseMic(m) {
+  if (m.ws) m.ws.close();
+  if (m.stream) for (const t of m.stream.getTracks()) t.stop();
+  if (m.enc && m.enc.state !== 'closed') m.enc.close();
+  if (m.ctx && m.ctx.state !== 'closed') m.ctx.close();
+}
+
+function stopMic() {
+  const m = mic;
+  mic = null;
+  setMicButton(false);
+  if (m) releaseMic(m);
+}
+
+async function startMic() {
+  if (!('AudioEncoder' in window) || !navigator.mediaDevices || !window.AudioWorkletNode) {
+    flashHint(window.isSecureContext ? '此瀏覽器不支援 WebCodecs 音訊編碼' : '需要以 HTTPS 開啟才能使用麥克風');
+    return;
+  }
+  const m = mic = {};
+  setMicButton(true);
+  // 在點擊當下建立 AudioContext，等權限對話框結束後才建立可能會被自動播放政策擋下
+  m.ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+  try {
+    m.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    if (mic !== m) throw new Error('canceled');
+    let src;
+    try {
+      src = m.ctx.createMediaStreamSource(m.stream);
+    } catch {
+      // Firefox 不允許與麥克風取樣率不同的 AudioContext 相接，改用麥克風的取樣率
+      const trackRate = m.stream.getAudioTracks()[0].getSettings().sampleRate;
+      if (!trackRate) throw new Error('無法取得麥克風取樣率');
+      m.ctx.close();
+      m.ctx = new AudioContext({ sampleRate: trackRate });
+      src = m.ctx.createMediaStreamSource(m.stream);
+    }
+    const rate = m.ctx.sampleRate;
+    const encCfg = { codec: 'opus', sampleRate: rate, numberOfChannels: 1, bitrate: MIC_BITRATE,
+      opus: { frameDuration: 20000 } };
+    if (!(await AudioEncoder.isConfigSupported(encCfg)).supported) throw new Error(`不支援 ${rate} Hz 的 Opus 編碼`);
+    if (mic !== m) throw new Error('canceled');
+
+    m.enc = new AudioEncoder({
+      output: (chunk) => {
+        const ws = m.ws;
+        if (!ws || ws.readyState !== WebSocket.OPEN || !m.ready || ws.bufferedAmount > 16384) return;
+        const buf = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(buf);
+        ws.send(buf);
+      },
+      error: (e) => {
+        console.warn('audio encoder error', e);
+        if (mic === m) {
+          flashHint('麥克風編碼錯誤');
+          stopMic();
+        }
+      },
+    });
+    m.enc.configure(encCfg);
+
+    const url = URL.createObjectURL(new Blob([MIC_WORKLET], { type: 'text/javascript' }));
+    try {
+      await m.ctx.audioWorklet.addModule(url);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    if (mic !== m) throw new Error('canceled');
+    const node = new AudioWorkletNode(m.ctx, 'webkvm-mic', { numberOfInputs: 1, numberOfOutputs: 0 });
+    let ts = 0;
+    node.port.onmessage = (e) => {
+      if (mic !== m || m.enc.state !== 'configured') return;
+      const ad = new AudioData({ format: 'f32', sampleRate: rate, numberOfFrames: e.data.length,
+        numberOfChannels: 1, timestamp: ts, data: e.data });
+      ts += e.data.length * 1e6 / rate;
+      m.enc.encode(ad);
+      ad.close();
+    };
+    src.connect(node);
+    await m.ctx.resume();
+    if (mic !== m) throw new Error('canceled');
+
+    const ws = m.ws = new WebSocket(wsUrl('/ws/mic'));
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') return;
+      const msg = JSON.parse(ev.data);
+      if (msg.t === 'ready') m.ready = true;
+      else if (msg.t === 'error') flashHint('麥克風錯誤：' + msg.msg);
+    };
+    ws.onclose = () => {
+      if (mic === m) stopMic();
+    };
+  } catch (e) {
+    if (mic !== m) {
+      releaseMic(m); // 期間已被關閉：stopMic 當時還沒拿到的 stream 等資源在這裡釋放
+      return;
+    }
+    console.warn('mic start failed', e);
+    flashHint('無法開啟麥克風：' + (e.name === 'NotAllowedError' ? '未取得權限' : e.message));
+    stopMic();
+  }
+}
+
+$('#btn-mic').addEventListener('click', () => (mic ? stopMic() : startMic()));
+
 // ---------- HID ----------
 
 let hws = null;
@@ -529,6 +670,10 @@ async function loadState() {
   if (![...br.options].some((o) => +o.value === v.bitrate)) br.add(new Option(`${v.bitrate / 1000} Mbps`, v.bitrate));
   br.value = v.bitrate;
   renderStatus(state.hid);
+
+  const mb = $('#btn-mic');
+  mb.disabled = !state.mic.available && !mic;
+  mb.title = state.mic.available ? '把本機麥克風送到被控端' : state.mic.reason;
 }
 
 async function applyVideo() {

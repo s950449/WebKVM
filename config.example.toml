@@ -25,6 +25,13 @@ enabled = true
 device = "auto"       # auto 會找 MACROSILICON 擷取卡；或 ALSA 名稱如 "hw:CARD=Video,DEV=0"，或 "pulse:<來源名稱>"
 bitrate = 128         # Opus kbps
 
+[mic]
+# 把瀏覽器的麥克風送到被控端：本機需有一個輸出裝置接到被控端的麥克風輸入
+# （例如 USB 音效卡的耳機孔用 3.5 mm 線接到被控端 Mic-in）。未設定時麥克風按鈕會停用。
+enabled = true
+device = ""           # ALSA 名稱如 "plughw:CARD=Device,DEV=0"（`aplay -L` 查詢），或 "pulse:<sink 名稱>"（`pactl list short sinks`），"pulse:" 為預設輸出
+channels = 2
+
 [hid]
 port = "auto"         # auto 會找 /dev/serial/by-id/usb-1a86_*
 baud = 115200         # 依 CH9329 的設定，出廠預設為 9600

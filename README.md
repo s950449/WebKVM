@@ -5,6 +5,7 @@
 ```
 被控電腦 ── HDMI ──▶ 擷取卡 (YUYV) ──USB3──▶ 本機 ffmpeg (H.264) ──WebSocket──▶ 瀏覽器 (WebCodecs)
                        └─ (HDMI 音訊) ──────▶ 本機 ffmpeg (Opus)  ──WebSocket──▶ 瀏覽器 (Web Audio)
+被控電腦 ◀─ Mic-in ── USB 音效卡 ◀─ 本機 ffmpeg (Opus→PCM) ◀──WebSocket── 瀏覽器（麥克風，選用）
 被控電腦 ◀─ USB HID ── CH9329 ◀─ UART ─ CH340 ◀── USB ── 本機 ◀──WebSocket── 瀏覽器（鍵盤/滑鼠）
 ```
 
@@ -45,6 +46,9 @@ WebCodecs 只在 HTTPS（或 localhost）下可用，所以請不要關掉 TLS�
 - **絕對滑鼠**：本機游標在哪，被控端游標就在哪。BIOS 或部分遊戲不支援絕對座標時改用 **相對滑鼠**（Pointer Lock，按 Esc 解除）。
 - **全螢幕** 時會鎖定鍵盤（Chromium），Esc、Alt+Tab、Win 鍵也會送到被控端；長按 Esc 離開全螢幕。
 - **聲音**：按工具列的「聲音」開啟被控端 HDMI 音訊（瀏覽器規定需點擊後才能播放），偏好會記在瀏覽器中。
+- **麥克風**：按「麥克風」把瀏覽器的麥克風送到被控端。需要一個本機輸出裝置接到被控端的麥克風輸入
+  （例如 USB 音效卡耳機孔 → 3.5 mm 線 → 被控端 Mic-in），並在 `config.toml` 的 `[mic] device` 指定；
+  未設定時按鈕停用。同時只能有一個瀏覽器使用，新開的會接手。不會自動恢復開啟。
 - **貼上文字** 以 US 鍵盤配置逐字輸入，只支援 ASCII。
 - **防休眠**：開啟後，被控端超過 `[hid] jiggle_interval` 秒（預設 60）沒有收到任何輸入時，把滑鼠右移 1 單位再移回，
   游標位置不變。由伺服器執行，關閉瀏覽器後仍持續；按住按鍵或滑鼠鍵時不會觸發。開關會保存，重啟後沿用。
@@ -58,6 +62,9 @@ WebCodecs 只在 HTTPS（或 localhost）下可用，所以請不要關掉 TLS�
 - **音訊**：ffmpeg 從 ALSA 讀擷取卡的 48 kHz 立體聲 → Opus 20 ms 封包 → Ogg 輸出到 stdout，伺服器拆出 Opus 封包送出；
   瀏覽器以 `AudioDecoder` 解碼後排入 Web Audio，維持約 60 ms 緩衝，超過 300 ms 就重新對齊以免延遲累積。
   沒有人開聲音時不會啟動音訊擷取。
+- **麥克風**：瀏覽器以 AudioWorklet 取 PCM → `AudioEncoder` 編成 Opus 單聲道 20 ms 封包送出；伺服器把每個封包包成一頁 Ogg
+  寫進 ffmpeg 的 stdin，解碼後輸出到 ALSA 或 PulseAudio/PipeWire（`pulse:<sink>`，緩衝 60 ms）。
+  pipe 緩衝縮到 4 KB，輸出跟不上時直接丟封包，避免延遲累積；建議使用 `pulse:`，ALSA 輸出本身最多約有 0.7 秒緩衝。
 - **HID**：CH9329 協定（`57 AB addr cmd len data sum`），所有序列埠 I/O 在單一執行緒上；
   滑鼠移動會合併成最新一筆，避免序列埠塞車。每秒查詢一次晶片狀態（被控端 USB 連線、Num/Caps/Scroll 燈號）。
 - **安全**：scrypt 雜湊密碼、記憶體內 session（重啟伺服器需重新登入）、Cookie `HttpOnly; Secure; SameSite=Strict`、

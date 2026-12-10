@@ -10,7 +10,8 @@ from aiohttp import WSMsgType, web
 from . import auth, config
 from .audio import AudioPipeline
 from .ch9329 import CH9329
-from .pipeline import FFmpegPipeline
+from .mic import MicSink
+from .pipeline import FFmpegPipeline, PipelineError
 from .video import VideoPipeline, list_devices, list_modes
 
 log = logging.getLogger(__name__)
@@ -29,6 +30,7 @@ K_LIMITER = web.AppKey("limiter", auth.LoginLimiter)
 K_HID = web.AppKey("hid", CH9329)
 K_VIDEO = web.AppKey("video", VideoPipeline)
 K_AUDIO = web.AppKey("audio", AudioPipeline)
+K_MIC = web.AppKey("mic", MicSink)
 K_HID_WS = web.AppKey("hid_ws", set)
 
 
@@ -102,6 +104,7 @@ async def api_state(request):
     modes = await loop.run_in_executor(None, list_modes, desc["resolved"])
     return web.json_response({"video": desc, "devices": devices, "modes": modes,
                               "audio": request.app[K_AUDIO].describe(),
+                              "mic": request.app[K_MIC].describe(),
                               "hid": request.app[K_HID].status()}, headers=NO_CACHE)
 
 
@@ -162,6 +165,27 @@ async def _stream_ws(request, pipeline: FFmpegPipeline):
         with contextlib.suppress(asyncio.CancelledError, ConnectionError):
             await sender
         pipeline.unsubscribe(client)
+    return ws
+
+
+async def ws_mic(request):
+    mic = request.app[K_MIC]
+    ws = web.WebSocketResponse(heartbeat=20)
+    await ws.prepare(request)
+    try:
+        session = await mic.open(ws)
+    except (PipelineError, OSError) as e:
+        with contextlib.suppress(ConnectionError, RuntimeError):
+            await ws.send_json({"t": "error", "msg": str(e)})
+        await ws.close()
+        return ws
+    try:
+        await ws.send_json({"t": "ready"})
+        async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                session.write(msg.data)
+    finally:
+        await mic.close(session)
     return ws
 
 
@@ -242,6 +266,7 @@ async def _lifecycle(app):
         task.cancel()
     await app[K_VIDEO].shutdown()
     await app[K_AUDIO].shutdown()
+    await app[K_MIC].shutdown()
     await asyncio.get_running_loop().run_in_executor(None, app[K_HID].close)
 
 
@@ -257,6 +282,7 @@ def create_app(cfg, data_dir, pw_hash, secure):
                         cfg.hid.jiggle, cfg.hid.jiggle_interval)
     app[K_VIDEO] = VideoPipeline(cfg.video)
     app[K_AUDIO] = AudioPipeline(cfg.audio)
+    app[K_MIC] = MicSink(cfg.mic)
     app[K_HID_WS] = set()
     app.cleanup_ctx.append(_lifecycle)
     app.add_routes([
@@ -268,6 +294,7 @@ def create_app(cfg, data_dir, pw_hash, secure):
         web.post("/api/video", api_video),
         web.get("/ws/video", ws_video),
         web.get("/ws/audio", ws_audio),
+        web.get("/ws/mic", ws_mic),
         web.get("/ws/hid", ws_hid),
         web.static("/static", STATIC),
     ])
