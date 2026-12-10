@@ -9,3 +9,10 @@ dependencies = ["aiohttp>=3.9", "pyserial>=3.5"]
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
