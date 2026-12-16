@@ -344,7 +344,9 @@ def run(cfg, data_dir):
         print(f"\n  已產生初始登入密碼: {new_pw}\n  可用 `python -m webkvm passwd` 修改。\n", flush=True)
     ssl_ctx = auth.ssl_context(data_dir, cfg.server.cert, cfg.server.key) if cfg.server.tls else None
     config.load_state(cfg, data_dir)
-    app = create_app(cfg, data_dir, pw_hash, secure=ssl_ctx is not None)
+    # 關閉 TLS 時通常由前方的 HTTPS 反向代理終止 TLS，Cookie 仍須標記 Secure
+    secure = ssl_ctx is not None or bool(cfg.server.secure_cookie)
+    app = create_app(cfg, data_dir, pw_hash, secure=secure)
     scheme = "https" if ssl_ctx else "http"
     log.info("WebKVM 監聽 %s://%s:%d", scheme, cfg.server.host, cfg.server.port)
     web.run_app(app, host=cfg.server.host, port=cfg.server.port, ssl_context=ssl_ctx,

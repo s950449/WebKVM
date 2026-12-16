@@ -15,6 +15,7 @@ class ServerConfig:
     cert: str = ""      # 留空則自動產生自簽憑證
     key: str = ""
     session_hours: float = 12
+    secure_cookie: bool = True  # 關閉 TLS 時 Session Cookie 仍標記 Secure（前有 HTTPS 反向代理）
 
 
 @dataclass
