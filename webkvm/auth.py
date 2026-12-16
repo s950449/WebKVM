@@ -75,6 +75,7 @@ class LoginLimiter:
 
     def __init__(self):
         self._fails = {}
+        self._inflight = {}
 
     def _recent(self, ip):
         now = time.time()
@@ -83,7 +84,21 @@ class LoginLimiter:
         return fails
 
     def blocked(self, ip):
-        return len(self._recent(ip)) >= MAX_FAILS
+        return len(self._recent(ip)) + self._inflight.get(ip, 0) >= MAX_FAILS
+
+    def begin(self, ip):
+        """檢查並佔用一次嘗試名額（進行中的嘗試也算），已達上限回傳 False；回傳 True 時，嘗試結束後須呼叫 end()。"""
+        if self.blocked(ip):
+            return False
+        self._inflight[ip] = self._inflight.get(ip, 0) + 1
+        return True
+
+    def end(self, ip):
+        n = self._inflight.get(ip, 0) - 1
+        if n > 0:
+            self._inflight[ip] = n
+        else:
+            self._inflight.pop(ip, None)
 
     def fail(self, ip):
         self._recent(ip).append(time.time())
