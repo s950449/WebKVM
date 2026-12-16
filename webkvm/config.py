@@ -16,6 +16,7 @@ class ServerConfig:
     key: str = ""
     session_hours: float = 12
     secure_cookie: bool = True  # 關閉 TLS 時 Session Cookie 仍標記 Secure（前有 HTTPS 反向代理）
+    trusted_proxies: list[str] = field(default_factory=list)   # 反向代理的 IP 或網段，只有來自這些位址的連線才採用 X-Forwarded-For
 
 
 @dataclass

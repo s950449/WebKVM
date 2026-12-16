@@ -37,6 +37,8 @@ python3 -m webkvm passwd
 
 開啟 `https://<本機 IP>:8443`。憑證是自簽的，第一次需在瀏覽器中接受警告。
 WebCodecs 只在 HTTPS（或 localhost）下可用，所以請不要關掉 TLS，除非前面另有 HTTPS 反向代理。
+使用反向代理時，請讓代理設定 `X-Forwarded-For`，並在 `[server] trusted_proxies` 填入代理連過來的位址；
+否則所有連線都會被當成代理的 IP，任何人登入失敗 5 次就會把所有人鎖在外面。
 
 設定檔：複製 `config.example.toml` 為 `config.toml`。密碼雜湊、憑證與 WebUI 中調整的影像設定都存在 `data/`。
 

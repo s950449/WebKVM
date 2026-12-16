@@ -9,6 +9,7 @@ cert = ""             # 留空則自動在 data/ 產生自簽憑證
 key = ""
 session_hours = 12
 secure_cookie = true  # 關閉 TLS（前有 HTTPS 反向代理）時 Session Cookie 仍標記 Secure；只有直接以 http:// 連線時才設為 false
+trusted_proxies = []  # 前面有反向代理時填代理連過來的 IP 或網段（如 ["127.0.0.1"]），登入失敗鎖定才會依 X-Forwarded-For 中的客戶端 IP 計算
 
 [video]
 device = "auto"       # auto 會優先選 MACROSILICON (MS2130/MS2131)，或填 /dev/v4l/by-id/... 路徑

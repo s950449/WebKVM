@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
 import pathlib
@@ -29,6 +30,7 @@ K_PWHASH = web.AppKey("pw_hash", str)
 K_SECURE = web.AppKey("secure", bool)
 K_SESSIONS = web.AppKey("sessions", auth.Sessions)
 K_LIMITER = web.AppKey("limiter", auth.LoginLimiter)
+K_PROXIES = web.AppKey("trusted_proxies", tuple)
 K_HID = web.AppKey("hid", CH9329)
 K_VIDEO = web.AppKey("video", VideoPipeline)
 K_AUDIO = web.AppKey("audio", AudioPipeline)
@@ -39,6 +41,50 @@ K_HID_WS = web.AppKey("hid_ws", set)
 def _same_origin(request):
     origin = request.headers.get("Origin")
     return origin is None or urlsplit(origin).netloc == request.host
+
+
+def _parse_proxies(entries):
+    """把 [server] trusted_proxies（IP 或網段）轉成 ip_network；格式錯誤時拋出 ValueError。"""
+    if isinstance(entries, str):
+        entries = [entries]
+    nets = []
+    for entry in entries:
+        try:
+            nets.append(ipaddress.ip_network(str(entry).strip(), strict=False))
+        except ValueError:
+            raise ValueError(f"[server] trusted_proxies 中無效的位址: {entry!r}") from None
+    return tuple(nets)
+
+
+def _parse_ip(value):
+    try:
+        ip = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def _client_ip(request):
+    """登入失敗鎖定所用的客戶端 IP。
+
+    只有 TCP 對端在 trusted_proxies 中時才採用 X-Forwarded-For：由右往左跳過受信任的代理，
+    取第一個不受信任的位址（最右邊的項目由受信任代理加上，客戶端無法偽造）。
+    其餘情況一律使用 TCP 對端位址。
+    """
+    remote = request.remote or "?"
+    proxies = request.app[K_PROXIES]
+    client = _parse_ip(remote)
+    if client is None or not any(client in net for net in proxies):
+        return remote
+    hops = [h for v in request.headers.getall("X-Forwarded-For", ()) for h in v.split(",")]
+    for hop in reversed(hops):
+        ip = _parse_ip(hop)
+        if ip is None:
+            break
+        client = ip
+        if not any(ip in net for net in proxies):
+            break
+    return str(client)
 
 
 @web.middleware
@@ -95,7 +141,7 @@ async def login_page(request):
 
 async def login(request):
     app = request.app
-    ip = request.remote or "?"
+    ip = _client_ip(request)
     if not _same_origin(request):
         raise web.HTTPForbidden()
     limiter = app[K_LIMITER]
@@ -315,6 +361,7 @@ def create_app(cfg, data_dir, pw_hash, secure):
     app[K_SESSIONS] = auth.Sessions(cfg.server.session_hours)
     app[K_LIMITER] = auth.LoginLimiter()
     app[K_PWCHECK] = PasswordChecker()
+    app[K_PROXIES] = _parse_proxies(cfg.server.trusted_proxies)
     app[K_HID] = CH9329(cfg.hid.port, cfg.hid.baud, cfg.hid.address,
                         cfg.hid.jiggle, cfg.hid.jiggle_interval)
     app[K_VIDEO] = VideoPipeline(cfg.video)
