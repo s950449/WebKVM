@@ -16,7 +16,7 @@
 </form>
 <script>
   const e = new URLSearchParams(location.search).get('e');
-  const msg = {bad: '密碼錯誤', locked: '失敗次數過多，請 5 分鐘後再試'}[e];
+  const msg = {bad: '密碼錯誤', locked: '失敗次數過多，請 5 分鐘後再試', busy: '登入請求過多，請稍後再試'}[e];
   if (msg) { const p = document.getElementById('err'); p.textContent = msg; p.hidden = false; }
 </script>
 </body>

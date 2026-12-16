@@ -3,6 +3,7 @@ import contextlib
 import json
 import logging
 import pathlib
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
@@ -20,6 +21,7 @@ STATIC = pathlib.Path(__file__).parent / "static"
 COOKIE = "webkvm_session"
 PUBLIC_PATHS = ("/login",)
 NO_CACHE = {"Cache-Control": "no-store"}
+LOGIN_MAX_PENDING = 4  # 全域同時驗證中的登入上限，超過直接拒絕而不排隊
 
 K_CFG = web.AppKey("cfg", config.Config)
 K_DATA = web.AppKey("data_dir", pathlib.Path)
@@ -56,6 +58,33 @@ async def auth_middleware(request, handler):
 
 # ---------- 頁面與登入 ----------
 
+class PasswordChecker:
+    """在專用的單執行緒池做 scrypt 驗證，不佔用預設執行緒池；
+    同時驗證中的數量達上限時直接拒絕，不讓請求無限排隊。"""
+
+    def __init__(self, max_pending=LOGIN_MAX_PENDING):
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="webkvm-login")
+        self._max = max_pending
+        self._pending = 0
+
+    async def verify(self, pw, stored):
+        """回傳 True/False；忙碌（已達上限）時回傳 None。"""
+        if self._pending >= self._max:
+            return None
+        self._pending += 1
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                self._pool, auth.verify_password, pw, stored)
+        finally:
+            self._pending -= 1
+
+    def close(self):
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+K_PWCHECK = web.AppKey("pw_check", PasswordChecker)
+
+
 async def index(request):
     return web.FileResponse(STATIC / "index.html", headers=NO_CACHE)
 
@@ -69,17 +98,23 @@ async def login(request):
     ip = request.remote or "?"
     if not _same_origin(request):
         raise web.HTTPForbidden()
-    if app[K_LIMITER].blocked(ip):
+    limiter = app[K_LIMITER]
+    # 在任何 await 之前佔用名額，進行中的嘗試也計入失敗上限
+    if not limiter.begin(ip):
         raise web.HTTPFound("/login?e=locked")
-    form = await request.post()
-    pw = str(form.get("password", ""))
-    ok = await asyncio.get_running_loop().run_in_executor(
-        None, auth.verify_password, pw, app[K_PWHASH])
-    if not ok:
-        app[K_LIMITER].fail(ip)
-        log.warning("登入失敗: %s", ip)
-        raise web.HTTPFound("/login?e=bad")
-    app[K_LIMITER].reset(ip)
+    try:
+        form = await request.post()
+        pw = str(form.get("password", ""))
+        ok = await app[K_PWCHECK].verify(pw, app[K_PWHASH])
+        if ok is None:
+            raise web.HTTPFound("/login?e=busy")
+        if not ok:
+            limiter.fail(ip)
+            log.warning("登入失敗: %s", ip)
+            raise web.HTTPFound("/login?e=bad")
+    finally:
+        limiter.end(ip)
+    limiter.reset(ip)
     log.info("登入成功: %s", ip)
     resp = web.HTTPFound("/")
     resp.set_cookie(COOKIE, app[K_SESSIONS].create(), httponly=True, secure=app[K_SECURE],
@@ -267,6 +302,7 @@ async def _lifecycle(app):
     await app[K_VIDEO].shutdown()
     await app[K_AUDIO].shutdown()
     await app[K_MIC].shutdown()
+    app[K_PWCHECK].close()
     await asyncio.get_running_loop().run_in_executor(None, app[K_HID].close)
 
 
@@ -278,6 +314,7 @@ def create_app(cfg, data_dir, pw_hash, secure):
     app[K_SECURE] = secure
     app[K_SESSIONS] = auth.Sessions(cfg.server.session_hours)
     app[K_LIMITER] = auth.LoginLimiter()
+    app[K_PWCHECK] = PasswordChecker()
     app[K_HID] = CH9329(cfg.hid.port, cfg.hid.baud, cfg.hid.address,
                         cfg.hid.jiggle, cfg.hid.jiggle_interval)
     app[K_VIDEO] = VideoPipeline(cfg.video)
