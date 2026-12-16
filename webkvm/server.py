@@ -71,12 +71,14 @@ async def login(request):
         raise web.HTTPForbidden()
     if app[K_LIMITER].blocked(ip):
         raise web.HTTPFound("/login?e=locked")
+    # 在第一個 await 之前就先記下這次嘗試，登入成功才清除；
+    # 否則並行或延後送出內容的請求都能在失敗被記錄前通過上面的檢查
+    app[K_LIMITER].fail(ip)
     form = await request.post()
     pw = str(form.get("password", ""))
     ok = await asyncio.get_running_loop().run_in_executor(
         None, auth.verify_password, pw, app[K_PWHASH])
     if not ok:
-        app[K_LIMITER].fail(ip)
         log.warning("登入失敗: %s", ip)
         raise web.HTTPFound("/login?e=bad")
     app[K_LIMITER].reset(ip)
