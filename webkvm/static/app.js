@@ -5,6 +5,8 @@ const canvas = $('#screen');
 const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const overlay = $('#overlay');
 const hint = $('#hint');
+// 主要輸入是手指的裝置（手機、平板）改用 mobile.js 的觸控介面
+const touchUI = matchMedia('(pointer: coarse)').matches;
 const wsUrl = (p) => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + p;
 
 function showOverlay(text) {
@@ -442,6 +444,7 @@ function connectHid() {
     else if (m.t === 'typed' && m.skipped) flashHint(`有 ${m.skipped} 個非 ASCII 字元無法輸入，已略過`);
   };
   hws.onclose = () => {
+    document.dispatchEvent(new Event('webkvm:release')); // 斷線時伺服器會放開所有按鍵
     renderStatus(null);
     checkAuth();
     setTimeout(connectHid, 2000);
@@ -500,14 +503,17 @@ function releaseAll() {
   pressed.clear();
   buttons = 0;
   send({ t: 'release' });
+  document.dispatchEvent(new Event('webkvm:release'));
 }
 
 canvas.addEventListener('focus', () => {
   canvas.classList.add('captured');
   hint.hidden = true;
 });
-canvas.addEventListener('blur', () => {
+canvas.addEventListener('blur', (e) => {
   canvas.classList.remove('captured');
+  // 叫出手機鍵盤時焦點只是換到輸入框，保留已按下的修飾鍵
+  if (e.relatedTarget && e.relatedTarget.id === 'osk') return;
   releaseAll();
   showHint();
 });
@@ -564,7 +570,11 @@ function sendButtons(e) {
   }
 }
 
+// 觸控介面的手指操作由 mobile.js 的手勢處理
+const byGesture = (e) => touchUI && e.pointerType !== 'mouse';
+
 canvas.addEventListener('pointerdown', (e) => {
+  if (byGesture(e)) return;
   canvas.focus();
   if (mouseMode === 'rel' && !relLocked()) {
     canvas.requestPointerLock();
@@ -576,12 +586,27 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 canvas.addEventListener('pointerup', (e) => {
+  if (byGesture(e)) return;
   if (mouseMode === 'rel' && !relLocked()) return;
   e.preventDefault();
   sendButtons(e);
 });
 
+// 瀏覽器中途接管指標時不會有 pointerup，要自己放開以免卡鍵
+canvas.addEventListener('pointercancel', (e) => {
+  if (byGesture(e) || !buttons) return;
+  buttons = 0;
+  flushMouse();
+  if (mouseMode === 'abs') {
+    const p = absPos(e);
+    send({ t: 'ma', x: p.x, y: p.y, b: 0 });
+  } else {
+    send({ t: 'mr', dx: 0, dy: 0, b: 0 });
+  }
+});
+
 canvas.addEventListener('pointermove', (e) => {
+  if (byGesture(e)) return;
   if (mouseMode === 'rel' && !relLocked()) return;
   if ((e.buttons & 7) !== buttons) { // 同時按多個鍵時只會觸發 pointermove
     sendButtons(e);
@@ -622,6 +647,10 @@ document.addEventListener('pointerlockchange', () => {
 let hintTimer = null;
 
 function showHint() {
+  if (touchUI) {
+    hint.hidden = true;
+    return;
+  }
   if (document.activeElement !== canvas) {
     hint.textContent = '點擊畫面開始操作鍵盤與滑鼠';
   } else if (mouseMode === 'rel' && !relLocked()) {
@@ -732,7 +761,8 @@ $('#dlg-paste').addEventListener('close', () => {
 });
 
 $('#btn-fs').addEventListener('click', async () => {
-  await $('#stage').requestFullscreen();
+  // 觸控介面的按鍵列在 #stage 外面，要整頁一起全螢幕
+  await (touchUI ? document.documentElement : $('#stage')).requestFullscreen();
   // 全螢幕時鎖定鍵盤，讓 Esc、Alt+Tab、Win 等按鍵也能送到被控端（Chromium 支援）
   if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {});
   canvas.focus();

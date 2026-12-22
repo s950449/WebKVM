@@ -78,7 +78,7 @@ body.app { display: flex; flex-direction: column; overflow: hidden; }
   justify-content: center;
   background: #000;
 }
-#screen { display: block; outline: none; cursor: crosshair; image-rendering: auto; }
+#screen { display: block; outline: none; touch-action: none; cursor: crosshair; image-rendering: auto; }
 #screen.captured { box-shadow: 0 0 0 1px var(--accent); }
 
 #overlay, #hint {
@@ -104,6 +104,61 @@ dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 dialog h2 { margin: 0 0 4px; font-size: 16px; }
 dialog textarea { width: 100%; font-family: ui-monospace, monospace; resize: vertical; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+
+/* ---------- 觸控介面（body.touch 由 mobile.js 加上） ---------- */
+body:not(.touch) .touch-only { display: none; }
+/* iOS 聚焦字級小於 16px 的欄位時會自動放大頁面 */
+@media (pointer: coarse) { input, select, textarea { font-size: 16px; } }
+
+/* 高度跟著 visualViewport，系統鍵盤彈出時畫面與按鍵列都留在鍵盤上方 */
+body.touch {
+  position: fixed;
+  top: var(--vv-top, 0);
+  left: 0;
+  width: 100%;
+  height: var(--vv-height, 100%);
+  touch-action: manipulation;
+  -webkit-text-size-adjust: 100%;
+}
+body.touch #stage { touch-action: none; }
+body.touch #stage, body.touch #keys, body.touch #bar {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+body.touch #bar { max-height: 60%; overflow-y: auto; flex-shrink: 0; }
+body.touch:not(.menu) #bar > .group:not(.status),
+body.touch:not(.menu) #bar .leds,
+body.touch:not(.menu) #stats { display: none; }
+body.touch.kbd #bar { display: none; }
+
+#osk {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  pointer-events: none;
+}
+
+#keys { flex-shrink: 0; padding: 4px; background: var(--panel); border-top: 1px solid var(--border); }
+#keys .row { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+#keys .row + .row { margin-top: 4px; }
+#keys .row[hidden] { display: none; }
+#keys .row.wide { grid-template-columns: repeat(3, 1fr); }
+#keys button { height: 38px; padding: 0; background: var(--bg); touch-action: manipulation; }
+#keys button:active { background: var(--border); }
+#keys button[aria-pressed="true"], #keys button[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+#keys button.locked { background: var(--accent); color: #fff; }
+@media (min-width: 600px) {
+  #keys .row { grid-template-columns: repeat(14, 1fr); }
+  #keys .row.wide { grid-template-columns: repeat(5, 1fr); }
+  #keys button { height: 34px; }
+}
 
 /* ---------- 登入 ---------- */
 body.login { display: grid; place-items: center; padding: 16px; }
