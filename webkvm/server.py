@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import functools
 import ipaddress
 import json
 import logging
@@ -22,6 +23,7 @@ STATIC = pathlib.Path(__file__).parent / "static"
 COOKIE = "webkvm_session"
 PUBLIC_PATHS = ("/login",)
 NO_CACHE = {"Cache-Control": "no-store"}
+WS_SESSION_ENDED = 4401  # WebSocket 關閉代碼：session 已登出或到期
 LOGIN_MAX_PENDING = 4  # 全域同時驗證中的登入上限，超過直接拒絕而不排隊
 
 K_CFG = web.AppKey("cfg", config.Config)
@@ -216,17 +218,47 @@ async def api_video(request):
 
 # ---------- WebSocket ----------
 
-async def ws_video(request):
-    return await _stream_ws(request, request.app[K_VIDEO])
+def _session_ws(body):
+    """把 body(request, ws) 包成 WebSocket handler，並綁定到開啟它的 session。
+
+    session 登出或到期時直接取消 body，不等下一則訊息，因此對方持續送 ping 或
+    已在緩衝區的訊息都無法延長連線。
+    """
+    @functools.wraps(body)
+    async def handler(request):
+        sessions = request.app[K_SESSIONS]
+        token = request.cookies.get(COOKIE)
+        ws = web.WebSocketResponse(heartbeat=20)
+        await ws.prepare(request)
+        if sessions.valid(token):  # 握手期間可能已登出
+            task = asyncio.create_task(body(request, ws))
+            cancel = task.cancel
+            sessions.watch(token, cancel)
+            try:
+                await task
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise  # 被取消的是 handler 本身（例如伺服器關閉），不是 session 結束
+            finally:
+                sessions.unwatch(token, cancel)
+        if not sessions.valid(token):
+            with contextlib.suppress(ConnectionError, RuntimeError, TimeoutError):
+                await asyncio.wait_for(ws.close(code=WS_SESSION_ENDED, message=b"session ended"), 5)
+        return ws
+    return handler
 
 
-async def ws_audio(request):
-    return await _stream_ws(request, request.app[K_AUDIO])
+@_session_ws
+async def ws_video(request, ws):
+    await _stream_ws(ws, request.app[K_VIDEO])
 
 
-async def _stream_ws(request, pipeline: FFmpegPipeline):
-    ws = web.WebSocketResponse(heartbeat=20)
-    await ws.prepare(request)
+@_session_ws
+async def ws_audio(request, ws):
+    await _stream_ws(ws, request.app[K_AUDIO])
+
+
+async def _stream_ws(ws, pipeline: FFmpegPipeline):
     client = pipeline.subscribe()
 
     async def pump():
@@ -246,20 +278,18 @@ async def _stream_ws(request, pipeline: FFmpegPipeline):
         with contextlib.suppress(asyncio.CancelledError, ConnectionError):
             await sender
         pipeline.unsubscribe(client)
-    return ws
 
 
-async def ws_mic(request):
+@_session_ws
+async def ws_mic(request, ws):
     mic = request.app[K_MIC]
-    ws = web.WebSocketResponse(heartbeat=20)
-    await ws.prepare(request)
     try:
         session = await mic.open(ws)
     except (PipelineError, OSError) as e:
         with contextlib.suppress(ConnectionError, RuntimeError):
             await ws.send_json({"t": "error", "msg": str(e)})
         await ws.close()
-        return ws
+        return
     try:
         await ws.send_json({"t": "ready"})
         async for msg in ws:
@@ -267,7 +297,6 @@ async def ws_mic(request):
                 session.write(msg.data)
     finally:
         await mic.close(session)
-    return ws
 
 
 def _handle_hid(app, m):
@@ -297,19 +326,20 @@ def _handle_hid(app, m):
         log.info("防休眠%s", "開啟" if on else "關閉")
 
 
-async def ws_hid(request):
-    ws = web.WebSocketResponse(heartbeat=20)
-    await ws.prepare(request)
+@_session_ws
+async def ws_hid(request, ws):
     hid = request.app[K_HID]
+    token = request.cookies.get(COOKIE)
     clients = request.app[K_HID_WS]
     clients.add(ws)
-    await ws.send_json({"t": "status", **hid.status()})
     try:
+        await ws.send_json({"t": "status", **hid.status()})
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 continue
             try:
-                reply = _handle_hid(request.app, json.loads(msg.data))
+                with hid.owned_by(token):
+                    reply = _handle_hid(request.app, json.loads(msg.data))
             except (ValueError, KeyError, TypeError) as e:
                 log.debug("無效的 HID 訊息 %r: %s", msg.data[:200], e)
                 continue
@@ -317,8 +347,7 @@ async def ws_hid(request):
                 await ws.send_json(reply)
     finally:
         clients.discard(ws)
-        hid.release_all()
-    return ws
+        hid.release_all()  # 不屬於任何 session，不會被 discard() 清掉
 
 
 async def _status_broadcaster(app):
@@ -339,9 +368,15 @@ async def _jiggler(app):
         app[K_HID].jiggle_tick()
 
 
+async def _session_reaper(app):
+    while True:
+        await asyncio.sleep(1)
+        app[K_SESSIONS].purge()
+
+
 async def _lifecycle(app):
     app[K_HID].start()
-    tasks = [asyncio.create_task(_status_broadcaster(app)), asyncio.create_task(_jiggler(app))]
+    tasks = [asyncio.create_task(f(app)) for f in (_status_broadcaster, _jiggler, _session_reaper)]
     yield
     for task in tasks:
         task.cancel()
@@ -358,12 +393,12 @@ def create_app(cfg, data_dir, pw_hash, secure):
     app[K_DATA] = data_dir
     app[K_PWHASH] = pw_hash
     app[K_SECURE] = secure
-    app[K_SESSIONS] = auth.Sessions(cfg.server.session_hours)
     app[K_LIMITER] = auth.LoginLimiter()
     app[K_PWCHECK] = PasswordChecker()
     app[K_PROXIES] = _parse_proxies(cfg.server.trusted_proxies)
     app[K_HID] = CH9329(cfg.hid.port, cfg.hid.baud, cfg.hid.address,
                         cfg.hid.jiggle, cfg.hid.jiggle_interval)
+    app[K_SESSIONS] = auth.Sessions(cfg.server.session_hours, on_end=app[K_HID].discard)
     app[K_VIDEO] = VideoPipeline(cfg.video)
     app[K_AUDIO] = AudioPipeline(cfg.audio)
     app[K_MIC] = MicSink(cfg.mic)

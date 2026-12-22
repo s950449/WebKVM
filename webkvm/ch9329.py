@@ -1,4 +1,5 @@
 """CH9329 UART→USB HID 驅動。所有序列埠 I/O 都在單一背景執行緒上進行。"""
+import contextlib
 import glob
 import logging
 import threading
@@ -66,7 +67,7 @@ class CH9329:
         self.baud = baud
         self.addr = address
         self._cv = threading.Condition()
-        self._items = deque()
+        self._items = deque()  # (cmd, data, owner)
         self._move = None  # 只保留最新一筆尚未送出的滑鼠移動
         self._ser = None
         self._open_err = None
@@ -82,6 +83,7 @@ class CH9329:
         self._buttons = 0
         self._pos = (ABS_MAX // 2, ABS_MAX // 2)
         self._abs = True
+        self._owner = None
         self._last_input = time.monotonic()
         self._thread = threading.Thread(target=self._run, name="ch9329", daemon=True)
 
@@ -100,6 +102,32 @@ class CH9329:
     def status(self):
         with self._cv:
             return dict(self._status)
+
+    @contextlib.contextmanager
+    def owned_by(self, owner):
+        """區塊內送出的輸入都標記為 owner 所有，之後可用 discard(owner) 清掉。區塊內不可 await。"""
+        self._owner = owner
+        try:
+            yield
+        finally:
+            self._owner = None
+
+    def discard(self, owner):
+        """丟棄 owner 尚未送出的輸入，其他人的保留。"""
+        with self._cv:
+            dropped = {i[0] for i in self._items if i[2] == owner}
+            self._items = deque(i for i in self._items if i[2] != owner)
+            if self._move and self._move[2] == owner:
+                dropped.add(self._move[0])
+                self._move = None
+        # 丟掉的可能包含「放開滑鼠鍵」，補送目前的按鍵狀態以免卡住；
+        # 鍵盤不必補，連線結束時的 release_all() 一定會送出全部放開
+        if CMD_MS_ABS in dropped:
+            x, y = self._pos
+            b = self._buttons if self._abs else 0
+            self._submit(CMD_MS_ABS, bytes([0x02, b, x & 0xFF, x >> 8, y & 0xFF, y >> 8, 0]))
+        if CMD_MS_REL in dropped:
+            self._submit(CMD_MS_REL, bytes([0x01, 0 if self._abs else self._buttons, 0, 0, 0]))
 
     def key(self, usage, down):
         usage = int(usage) & 0xFF
@@ -209,12 +237,12 @@ class CH9329:
             if not self._status["serial"]:
                 return
             if coalesce:
-                self._move = (cmd, data)
+                self._move = (cmd, data, self._owner)
             else:
                 if self._move:
                     self._items.append(self._move)
                     self._move = None
-                self._items.append((cmd, data))
+                self._items.append((cmd, data, self._owner))
             self._cv.notify()
 
     def _take(self, timeout):
@@ -302,7 +330,7 @@ class CH9329:
             try:
                 if item:
                     try:
-                        self._xfer(*item)
+                        self._xfer(*item[:2])
                     except CH9329Error as e:
                         log.debug("%s", e)
                 if time.monotonic() >= next_poll:

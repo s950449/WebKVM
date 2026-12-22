@@ -48,9 +48,13 @@ def load_or_init_password(data_dir):
 
 
 class Sessions:
-    def __init__(self, hours):
+    """on_end(token) 與 watch() 註冊的 callback 會在 session 登出或到期時同步呼叫。"""
+
+    def __init__(self, hours, on_end=None):
         self.ttl = hours * 3600
         self._tokens = {}
+        self._watchers = {}
+        self._on_end = on_end
 
     def create(self):
         token = secrets.token_urlsafe(32)
@@ -62,12 +66,33 @@ class Sessions:
         if exp is None:
             return False
         if exp < time.time():
-            del self._tokens[token]
+            self.revoke(token)
             return False
         return True
 
     def revoke(self, token):
-        self._tokens.pop(token, None)
+        if self._tokens.pop(token, None) is None:
+            return
+        for callback in self._watchers.pop(token, ()):
+            callback()
+        if self._on_end:
+            self._on_end(token)
+
+    def purge(self):
+        """結束所有已到期的 session（到期本身不會觸發任何事件，須定期呼叫）。"""
+        now = time.time()
+        for token in [t for t, exp in self._tokens.items() if exp < now]:
+            self.revoke(token)
+
+    def watch(self, token, callback):
+        self._watchers.setdefault(token, set()).add(callback)
+
+    def unwatch(self, token, callback):
+        callbacks = self._watchers.get(token)
+        if callbacks:
+            callbacks.discard(callback)
+            if not callbacks:
+                del self._watchers[token]
 
 
 class LoginLimiter:
