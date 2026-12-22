@@ -51,10 +51,10 @@ class JiggleTests(unittest.TestCase):
     def test_moves_and_returns_when_idle(self):
         self.assertTrue(self.chip.jiggle_tick(now=60.0))
         items = list(self.chip._items)
-        self.assertEqual([c for c, _ in items], [CMD_MS_REL, CMD_MS_REL])
-        dx = [d[2] - 256 if d[2] > 127 else d[2] for _, d in items]
+        self.assertEqual([c for c, *_ in items], [CMD_MS_REL, CMD_MS_REL])
+        dx = [d[2] - 256 if d[2] > 127 else d[2] for _, d, _ in items]
         self.assertEqual(sum(dx), 0)
-        self.assertTrue(all(d[1] == 0 for _, d in items))
+        self.assertTrue(all(d[1] == 0 for _, d, _ in items))
         self.assertFalse(self.chip.jiggle_tick(now=61.0))  # 剛移動過，重新計時
 
     def test_skips_when_not_idle_disabled_or_unplugged(self):
