@@ -194,6 +194,72 @@ def test_only_ended_sessions_input_is_dropped(tmp_path, monkeypatch, disconnect_
     _run(tmp_path, monkeypatch, scenario)
 
 
+def _numbered_status(hid, monkeypatch):
+    """讓測試控制狀態何時改變；pad 讓每一筆都超過 aiohttp 檢查 drain 的門檻 (256 KiB)。"""
+    real, state = hid.status, {"n": 0}
+    monkeypatch.setattr(hid, "status", lambda: {**real(), **state, "pad": "x" * 300_000})
+    return state
+
+
+async def _stalled_hid(app, client, token):
+    """開一個不讀取的 /ws/hid 並塞滿伺服器的送出緩衝，回傳它的 request 與卡在 drain 的 task。"""
+    await client.ws_connect("/ws/hid", headers=_cookie(token))
+    await _until(lambda: app[server.K_HID_WS])
+    (ws, request), = app[server.K_HID_WS].items()
+
+    async def fill():
+        while True:
+            await ws.send_bytes(bytes(1 << 20))
+
+    task = asyncio.create_task(fill())
+    high = request.transport.get_write_buffer_limits()[1]
+    await _until(lambda: request.transport.get_write_buffer_size() > high)
+    return request, task
+
+
+async def _status(ws, n):
+    while (await ws.receive_json(timeout=4))["n"] != n:
+        pass
+
+
+def test_stalled_socket_does_not_block_status_for_others(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "STATUS_SEND_TIMEOUT", 2)
+
+    async def scenario(app, client):
+        state = _numbered_status(app[server.K_HID], monkeypatch)
+        sessions = app[server.K_SESSIONS]
+        request, fill = await _stalled_hid(app, client, sessions.create())
+        kept = await client.ws_connect("/ws/hid", headers=_cookie(sessions.create()))
+        for n in (1, 2):
+            state["n"] = n
+            await _status(kept, n)
+        assert request.transport is not None and not fill.done()  # 仍然卡住
+        await _until(lambda: len(app[server.K_HID_WS]) == 1)  # 逾時後只中斷卡住的連線
+        with pytest.raises(ConnectionError):
+            await fill
+        state["n"] = 3
+        await _status(kept, 3)
+
+    _run(tmp_path, monkeypatch, scenario)
+
+
+def test_cancelled_send_does_not_end_status_updates(tmp_path, monkeypatch):
+    async def scenario(app, client):
+        state = _numbered_status(app[server.K_HID], monkeypatch)
+        sessions = app[server.K_SESSIONS]
+        request, fill = await _stalled_hid(app, client, sessions.create())
+        kept = await client.ws_connect("/ws/hid", headers=_cookie(sessions.create()))
+        state["n"] = 1
+        await _status(kept, 1)
+        fill.cancel()  # 與狀態的送出共用同一個 drain future，兩者一起被取消
+        for n in (2, 3):
+            state["n"] = n
+            await _status(kept, n)
+        request.transport.abort()
+
+    _run(tmp_path, monkeypatch, scenario)
+
+
 def test_discard_resends_dropped_button_release():
     chip = CH9329()
     chip._set(serial=True)
