@@ -104,17 +104,31 @@ def test_lockout_behind_proxy_is_per_client():
     asyncio.run(scenario())
 
 
+def test_run_listens_with_the_apps_connection_limit(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(server.auth, "load_or_init_password", lambda data_dir: ("hash", None))
+    monkeypatch.setattr(server.config, "load_state", lambda cfg, data_dir: None)
+    monkeypatch.setattr(server, "_listen", lambda host, port, conns: (host, port, conns))
+    monkeypatch.setattr(server.web, "run_app", lambda app, **kw: seen.update(kw, app=app))
+    cfg = config.Config()
+    cfg.server.tls, cfg.server.host = False, "192.0.2.1"
+    server.run(cfg, tmp_path)
+    assert seen["sock"] == ("192.0.2.1", 8443, seen["app"][server.K_CONNS])
+    assert seen["app"][server.K_CONNS]._limit == 256
+
+
 def _run(monkeypatch, tmp_path, cfg):
     seen = {}
 
     def fake_create_app(cfg, data_dir, pw_hash, secure):
         seen["secure"] = secure
-        return object()
+        return {server.K_CONNS: server.AnonConnections()}
 
     monkeypatch.setattr(server.auth, "load_or_init_password", lambda data_dir: ("hash", None))
     monkeypatch.setattr(server.auth, "ssl_context", lambda *a, **k: object())
     monkeypatch.setattr(server.config, "load_state", lambda cfg, data_dir: None)
     monkeypatch.setattr(server, "create_app", fake_create_app)
+    monkeypatch.setattr(server, "_listen", lambda *a: [])
     monkeypatch.setattr(server.web, "run_app", lambda *a, **k: None)
     server.run(cfg, tmp_path)
     return seen["secure"]

@@ -5,7 +5,7 @@ description = "CH9329 + USB capture card (MS2130/MS2131) web KVM"
 requires-python = ">=3.11"
 license = "BSD-2-Clause"
 license-files = ["LICENSE"]
-dependencies = ["aiohttp>=3.9", "pyserial>=3.5"]
+dependencies = ["aiohttp>=3.14.5", "pyserial>=3.5"]
 
 [tool.uv]
 package = false

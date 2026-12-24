@@ -1,10 +1,12 @@
 import asyncio
 import contextlib
+import errno
 import functools
 import ipaddress
 import json
 import logging
 import pathlib
+import socket
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
@@ -26,6 +28,7 @@ NO_CACHE = {"Cache-Control": "no-store"}
 # 禁止被任何頁面以框架嵌入：同站的其他來源嵌入時 Cookie 照樣送出，可誘騙操作者把點擊與按鍵送到被控端
 NO_FRAMING = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY"}
 WS_SESSION_ENDED = 4401  # WebSocket 關閉代碼：session 已登出或到期
+MAX_ANON_CONNECTIONS = 256  # 尚未出示有效 session 的連線上限，超過時關閉其中最舊的
 LOGIN_MAX_PENDING = 4  # 全域同時驗證中的登入上限，超過直接拒絕而不排隊
 HID_MAX_PENDING = 50000  # HID 佇列上限（見 CH9329.pending）；約 250 萬字，正常使用不會達到
 STATUS_SEND_TIMEOUT = 5  # 秒；HID 連線超過這個時間仍收不下狀態就中斷
@@ -93,12 +96,103 @@ def _client_ip(request):
     return str(client)
 
 
+class AnonConnections:
+    """限制尚未登入的連線數，避免未登入者用光檔案描述子。
+
+    從 accept 起就列管，因此 TLS 握手未完成或一直不送請求的連線也算在內。達上限時關閉最舊的
+    而不是拒絕新的，佔著連線不放的人就無法把操作者擋在外面。連線送出帶有效 session 的請求後不再列管。
+    """
+
+    def __init__(self, limit=MAX_ANON_CONNECTIONS):
+        self._limit = limit
+        self._socks = {}  # 依接受順序排列
+        self._evicted = set()  # 已 shutdown 但 transport 尚未關閉
+
+    def add(self, sock):
+        for s in [s for s in self._socks if s.fileno() == -1]:
+            del self._socks[s]
+        self._evicted = {s for s in self._evicted if s.fileno() != -1}
+        if len(self._socks) >= self._limit:
+            oldest = next(iter(self._socks))
+            del self._socks[oldest]
+            # 只 shutdown 不 close：描述子仍由 asyncio 的 transport 持有，由它讀到 EOF 後關閉
+            with contextlib.suppress(OSError):
+                oldest.shutdown(socket.SHUT_RDWR)
+            self._evicted.add(oldest)
+        self._socks[sock] = None
+
+    @staticmethod
+    def _find(socks, transport):
+        sock = transport.get_extra_info("socket") if transport else None
+        fd = sock.fileno() if sock else -1
+        return next((s for s in socks if s.fileno() == fd), None) if fd != -1 else None
+
+    def release(self, transport):
+        self._socks.pop(self._find(self._socks, transport), None)
+
+    def evicted(self, transport):
+        """連線已被淘汰卻還在處理先前收下的請求（TLS 下 aiohttp 暫停讀取時不會察覺 EOF）。"""
+        return self._find(self._evicted, transport) is not None
+
+
+K_CONNS = web.AppKey("anon_connections", AnonConnections)
+
+
+class _Listener(socket.socket):
+    conns = None
+
+    def accept(self):
+        conn, addr = super().accept()
+        self.conns.add(conn)
+        return conn, addr
+
+
+def _listen(hosts, port, conns):
+    """建立監聽 socket；hosts 是單一位址或位址清單，空白代表所有介面。"""
+    socks, seen = [], set()
+    try:
+        for host in [hosts] if isinstance(hosts, str) or hosts is None else hosts:
+            bound, skipped = False, None
+            for family, _, _, _, addr in socket.getaddrinfo(
+                    host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE):
+                if (family, addr) in seen:
+                    bound = True
+                    continue
+                try:
+                    plain = socket.create_server(addr, family=family)
+                except OSError as e:
+                    # 與 asyncio 相同：主機沒有啟用 IPv6 等情況只略過該位址
+                    if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                        raise
+                    skipped = e
+                    continue
+                sock = _Listener(fileno=plain.detach())
+                sock.conns = conns
+                socks.append(sock)
+                seen.add((family, addr))
+                bound = True
+            if not bound and skipped:
+                raise skipped
+    except OSError:
+        for sock in socks:
+            sock.close()
+        raise
+    return socks
+
+
 @web.middleware
 async def auth_middleware(request, handler):
     path = request.path
+    conns = request.app[K_CONNS]
+    if conns.evicted(request.transport):
+        request.transport.abort()
+        raise web.HTTPServiceUnavailable()
+    logged_in = request.app[K_SESSIONS].valid(request.cookies.get(COOKIE))
+    if logged_in:
+        conns.release(request.transport)
     if path in PUBLIC_PATHS or path.startswith("/static/"):
         return await handler(request)
-    if not request.app[K_SESSIONS].valid(request.cookies.get(COOKIE)):
+    if not logged_in:
         if path.startswith(("/api/", "/ws/")):
             raise web.HTTPUnauthorized()
         raise web.HTTPFound("/login")
@@ -432,6 +526,7 @@ def create_app(cfg, data_dir, pw_hash, secure):
     app[K_DATA] = data_dir
     app[K_PWHASH] = pw_hash
     app[K_SECURE] = secure
+    app[K_CONNS] = AnonConnections()
     app[K_LIMITER] = auth.LoginLimiter()
     app[K_PWCHECK] = PasswordChecker()
     app[K_PROXIES] = _parse_proxies(cfg.server.trusted_proxies)
@@ -470,5 +565,5 @@ def run(cfg, data_dir):
     app = create_app(cfg, data_dir, pw_hash, secure=secure)
     scheme = "https" if ssl_ctx else "http"
     log.info("WebKVM 監聽 %s://%s:%d", scheme, cfg.server.host, cfg.server.port)
-    web.run_app(app, host=cfg.server.host, port=cfg.server.port, ssl_context=ssl_ctx,
+    web.run_app(app, sock=_listen(cfg.server.host, cfg.server.port, app[K_CONNS]), ssl_context=ssl_ctx,
                 print=None, access_log=None)
