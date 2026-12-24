@@ -759,6 +759,7 @@ $('#btn-paste').addEventListener('click', () => {
 $('#dlg-paste').addEventListener('close', () => {
   const dlg = $('#dlg-paste');
   if (dlg.returnValue === 'send' && $('#paste-text').value) send({ t: 'txt', s: $('#paste-text').value });
+  $('#paste-text').value = ''; // 可能是密碼，不留在頁面裡
   canvas.focus();
 });
 
