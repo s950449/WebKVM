@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 CHANNELS = 1          # 瀏覽器端固定編碼成單聲道
 PRE_SKIP = 312        # libopus 在 48 kHz 的標準 pre-skip
 MAX_BACKLOG = 2048    # 寫不進 ffmpeg 的位元組超過這個量就丟封包，避免延遲累積
+DISMISS_TIMEOUT = 5   # 秒；通知並關閉被接手連線的時限
 F_SETPIPE_SZ = 1031   # Linux：縮小 pipe 緩衝，否則 64 KB 等於好幾秒的延遲
 
 
@@ -146,6 +147,7 @@ class MicSink:
         self.cfg = cfg
         self.session = None
         self.last_error = None
+        self._dismissing = set()  # 保留參照，避免進行中的 task 被回收
         self._lock = asyncio.Lock()  # 避免兩個連線同時 open 各自啟動 ffmpeg
 
     def describe(self):
@@ -168,10 +170,11 @@ class MicSink:
     async def _open(self, ws):
         if self.session:
             old = self.session
-            with contextlib.suppress(ConnectionError, RuntimeError):
-                await old.ws.send_json({"t": "error", "msg": "麥克風已被其他連線接手"})
+            # 不等待：對方不讀取時送出會一直卡住，而這裡持有 _lock，其他人就都無法接手
+            task = asyncio.create_task(self._dismiss(old.ws))
+            self._dismissing.add(task)
+            task.add_done_callback(self._dismissing.discard)
             await self.close(old)
-            asyncio.create_task(old.ws.close())
 
         cmd = build_cmd(self.cfg)
         log.info("mic: 啟動 ffmpeg: %s", shlex.join(cmd))
@@ -188,6 +191,12 @@ class MicSink:
         self.session = s
         self.last_error = None
         return s
+
+    async def _dismiss(self, ws):
+        with contextlib.suppress(ConnectionError, RuntimeError, TimeoutError):
+            async with asyncio.timeout(DISMISS_TIMEOUT):
+                await ws.send_json({"t": "error", "msg": "麥克風已被其他連線接手"})
+                await ws.close()
 
     async def close(self, s):
         if s.closing:
