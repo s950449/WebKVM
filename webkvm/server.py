@@ -372,6 +372,7 @@ async def _session_reaper(app):
     while True:
         await asyncio.sleep(1)
         app[K_SESSIONS].purge()
+        app[K_LIMITER].purge()
 
 
 async def _lifecycle(app):
