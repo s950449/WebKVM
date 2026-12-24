@@ -11,6 +11,7 @@ import time
 
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
 MAX_FAILS, FAIL_WINDOW = 5, 300
+MAX_TRACKED_IPS = 10000  # LoginLimiter 最多記錄幾個 IP 的失敗，避免記憶體無限成長
 
 
 def hash_password(pw):
@@ -104,9 +105,7 @@ class LoginLimiter:
 
     def _recent(self, ip):
         now = time.time()
-        fails = [t for t in self._fails.get(ip, []) if now - t < FAIL_WINDOW]
-        self._fails[ip] = fails
-        return fails
+        return [t for t in self._fails.get(ip, ()) if now - t < FAIL_WINDOW]
 
     def blocked(self, ip):
         return len(self._recent(ip)) + self._inflight.get(ip, 0) >= MAX_FAILS
@@ -126,10 +125,20 @@ class LoginLimiter:
             self._inflight.pop(ip, None)
 
     def fail(self, ip):
-        self._recent(ip).append(time.time())
+        fails = self._recent(ip) + [time.time()]
+        self._fails.pop(ip, None)  # 重新插入，讓最久沒有失敗的 IP 排在最前面
+        if len(self._fails) >= MAX_TRACKED_IPS:
+            del self._fails[next(iter(self._fails))]
+        self._fails[ip] = fails
 
     def reset(self, ip):
         self._fails.pop(ip, None)
+
+    def purge(self):
+        """移除已超過鎖定時間的紀錄（不再連線的 IP 不會觸發任何事件，須定期呼叫）。"""
+        now = time.time()
+        for ip in [ip for ip, fails in self._fails.items() if now - fails[-1] >= FAIL_WINDOW]:
+            del self._fails[ip]
 
 
 def _local_ips():
