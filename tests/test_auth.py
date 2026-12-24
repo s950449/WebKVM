@@ -124,3 +124,39 @@ def test_password_checker_rejects_instead_of_queueing(monkeypatch):
         checker.close()
     assert len(calls) == 3
     assert all(name.startswith("webkvm-login") for name in calls)
+
+
+def _fail(lim, ip):
+    """嘗試一次錯誤密碼；已鎖定時回傳 False。"""
+    if not lim.begin(ip):
+        return False
+    lim.fail(ip)
+    lim.end(ip)
+    return True
+
+
+def test_limiter_counts_ipv6_by_64():
+    lim = auth.LoginLimiter()
+    assert sum(_fail(lim, f"2001:db8::{i:x}") for i in range(1, 100)) == auth.MAX_FAILS
+    assert not lim.blocked("2001:db8:0:1::1")
+    lim.reset("2001:db8::ffff")
+    assert not lim.blocked("2001:db8::1")
+
+
+def test_limiter_caps_ipv6_48():
+    lim = auth.LoginLimiter()
+    assert sum(_fail(lim, f"2001:db8:0:{i:x}::1") for i in range(500)) == auth.MAX_FAILS_SITE
+    assert not lim.blocked("2001:db8:1::1")
+    assert not lim._inflight
+    lim.reset("2001:db8:0:1::1")
+    assert lim.blocked("2001:db8:0:1::1")
+
+
+def test_limiter_treats_translated_ipv4_as_ipv4():
+    lim = auth.LoginLimiter()
+    for ip in ("192.0.2.1", "::ffff:192.0.2.1", "64:ff9b::192.0.2.1", "192.0.2.1", "::ffff:192.0.2.1"):
+        assert _fail(lim, ip)
+    assert lim.blocked("64:ff9b::192.0.2.1")
+    assert not lim.blocked("64:ff9b::192.0.2.2")
+    assert not lim.blocked("::ffff:192.0.2.2")
+    assert not lim.blocked("?")
