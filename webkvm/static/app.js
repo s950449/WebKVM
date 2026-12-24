@@ -751,6 +751,8 @@ $('#btn-jiggle').addEventListener('click', () => {
 
 $('#btn-paste').addEventListener('click', () => {
   $('#paste-text').value = '';
+  // 以 Esc 或返回手勢關閉時 returnValue 不會變，不清掉就會沿用上次的 'send'
+  $('#dlg-paste').returnValue = '';
   $('#dlg-paste').showModal();
 });
 
