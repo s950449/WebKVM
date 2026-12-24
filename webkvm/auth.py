@@ -1,13 +1,17 @@
 import base64
+import contextlib
+import errno
 import hashlib
 import hmac
 import ipaddress
 import os
+import pathlib
 import re
 import secrets
 import socket
 import ssl
 import subprocess
+import tempfile
 import time
 
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
@@ -36,9 +40,36 @@ def verify_password(pw, stored):
 
 
 def write_password(data_dir, pw):
-    p = data_dir / "password"
-    p.write_text(hash_password(pw) + "\n")
-    p.chmod(0o600)
+    text = hash_password(pw) + "\n"
+    p = pathlib.Path(os.path.realpath(data_dir / "password"))  # 是 symlink 時更新它指向的檔案
+    try:
+        _replace_private(p, text)
+    except OSError as e:
+        if e.errno not in (errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS, errno.EINVAL):
+            raise
+        # 目錄不可寫、無法保留擁有者，或檔案本身是掛載點：只能原地改寫，仍須先限制權限再寫入。
+        # 這時擋不住先前已開啟舊檔的人
+        with open(os.open(p, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.truncate(0)
+            f.write(text)
+
+
+def _replace_private(p, text):
+    """以全新的 0600 檔案取代 p 並保留擁有者，先前已開啟舊檔的人讀不到新內容。"""
+    fd, tmp = tempfile.mkstemp(prefix=".password-", dir=p.parent)
+    try:
+        with open(fd, "w") as f:
+            if p.exists():
+                old, new = p.stat(), os.fstat(fd)
+                if (old.st_uid, old.st_gid) != (new.st_uid, new.st_gid):
+                    os.fchown(fd, old.st_uid, old.st_gid)
+            f.write(text)
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def load_or_init_password(data_dir):
