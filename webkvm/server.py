@@ -23,6 +23,8 @@ STATIC = pathlib.Path(__file__).parent / "static"
 COOKIE = "webkvm_session"
 PUBLIC_PATHS = ("/login",)
 NO_CACHE = {"Cache-Control": "no-store"}
+# 禁止被任何頁面以框架嵌入：同站的其他來源嵌入時 Cookie 照樣送出，可誘騙操作者把點擊與按鍵送到被控端
+NO_FRAMING = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY"}
 WS_SESSION_ENDED = 4401  # WebSocket 關閉代碼：session 已登出或到期
 LOGIN_MAX_PENDING = 4  # 全域同時驗證中的登入上限，超過直接拒絕而不排隊
 
@@ -102,6 +104,11 @@ async def auth_middleware(request, handler):
     if (request.method != "GET" or path.startswith("/ws/")) and not _same_origin(request):
         raise web.HTTPForbidden()
     return await handler(request)
+
+
+async def _deny_framing(request, response):
+    """on_response_prepare：套用到所有回應，包含 /static/index.html、轉址與錯誤頁。"""
+    response.headers.update(NO_FRAMING)
 
 
 # ---------- 頁面與登入 ----------
@@ -389,6 +396,7 @@ async def _lifecycle(app):
 
 def create_app(cfg, data_dir, pw_hash, secure):
     app = web.Application(middlewares=[auth_middleware])
+    app.on_response_prepare.append(_deny_framing)
     app[K_CFG] = cfg
     app[K_DATA] = data_dir
     app[K_PWHASH] = pw_hash
