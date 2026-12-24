@@ -27,6 +27,7 @@ NO_CACHE = {"Cache-Control": "no-store"}
 NO_FRAMING = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY"}
 WS_SESSION_ENDED = 4401  # WebSocket 關閉代碼：session 已登出或到期
 LOGIN_MAX_PENDING = 4  # 全域同時驗證中的登入上限，超過直接拒絕而不排隊
+STATUS_SEND_TIMEOUT = 5  # 秒；HID 連線超過這個時間仍收不下狀態就中斷
 
 K_CFG = web.AppKey("cfg", config.Config)
 K_DATA = web.AppKey("data_dir", pathlib.Path)
@@ -39,7 +40,7 @@ K_HID = web.AppKey("hid", CH9329)
 K_VIDEO = web.AppKey("video", VideoPipeline)
 K_AUDIO = web.AppKey("audio", AudioPipeline)
 K_MIC = web.AppKey("mic", MicSink)
-K_HID_WS = web.AppKey("hid_ws", set)
+K_HID_WS = web.AppKey("hid_ws", dict)  # ws → 開啟它的 request
 
 
 def _same_origin(request):
@@ -341,7 +342,7 @@ async def ws_hid(request, ws):
     hid = request.app[K_HID]
     token = request.cookies.get(COOKIE)
     clients = request.app[K_HID_WS]
-    clients.add(ws)
+    clients[ws] = request
     try:
         await ws.send_json({"t": "status", **hid.status()})
         async for msg in ws:
@@ -356,20 +357,41 @@ async def ws_hid(request, ws):
             if reply:
                 await ws.send_json(reply)
     finally:
-        clients.discard(ws)
+        clients.pop(ws, None)
         hid.release_all()  # 不屬於任何 session，不會被 discard() 清掉
+
+
+async def _send_status(ws, request, st):
+    """把狀態送給單一連線；對方遲遲不讀取時中斷該連線。
+
+    逾時用中斷連線而不是取消來結束等待：aiohttp 同一連線的所有寫入共用一個 drain future，
+    取消其中一個等待者會連帶取消其他等待者。
+    """
+    def abort():
+        if request.transport is not None:
+            request.transport.abort()
+
+    timer = asyncio.get_running_loop().call_later(STATUS_SEND_TIMEOUT, abort)
+    try:
+        with contextlib.suppress(ConnectionError, RuntimeError):
+            await ws.send_json({"t": "status", **st})
+    finally:
+        timer.cancel()
 
 
 async def _status_broadcaster(app):
     last = None
+    sends = set()  # 保留參照，避免進行中的 task 被回收
     while True:
         await asyncio.sleep(0.5)
         st = app[K_HID].status()
         if st != last:
             last = st
-            for ws in list(app[K_HID_WS]):
-                with contextlib.suppress(ConnectionError, RuntimeError):
-                    await ws.send_json({"t": "status", **st})
+            # 各連線用獨立的 task 送出且不等待，單一連線卡住或被取消都不影響其他人
+            for ws, request in app[K_HID_WS].items():
+                task = asyncio.create_task(_send_status(ws, request, st))
+                sends.add(task)
+                task.add_done_callback(sends.discard)
 
 
 async def _jiggler(app):
@@ -414,7 +436,7 @@ def create_app(cfg, data_dir, pw_hash, secure):
     app[K_VIDEO] = VideoPipeline(cfg.video)
     app[K_AUDIO] = AudioPipeline(cfg.audio)
     app[K_MIC] = MicSink(cfg.mic)
-    app[K_HID_WS] = set()
+    app[K_HID_WS] = {}
     app.cleanup_ctx.append(_lifecycle)
     app.add_routes([
         web.get("/", index),
