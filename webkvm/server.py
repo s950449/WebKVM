@@ -8,7 +8,7 @@ import pathlib
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
-from aiohttp import WSMsgType, web
+from aiohttp import WSCloseCode, WSMsgType, web
 
 from . import auth, config
 from .audio import AudioPipeline
@@ -27,6 +27,7 @@ NO_CACHE = {"Cache-Control": "no-store"}
 NO_FRAMING = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY"}
 WS_SESSION_ENDED = 4401  # WebSocket 關閉代碼：session 已登出或到期
 LOGIN_MAX_PENDING = 4  # 全域同時驗證中的登入上限，超過直接拒絕而不排隊
+HID_MAX_PENDING = 50000  # HID 佇列上限（見 CH9329.pending）；約 250 萬字，正常使用不會達到
 STATUS_SEND_TIMEOUT = 5  # 秒；HID 連線超過這個時間仍收不下狀態就中斷
 
 K_CFG = web.AppKey("cfg", config.Config)
@@ -348,10 +349,14 @@ async def ws_hid(request, ws):
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 continue
+            if hid.pending() >= HID_MAX_PENDING:
+                log.warning("HID 佇列已滿，中斷連線")
+                await ws.close(code=WSCloseCode.TRY_AGAIN_LATER, message=b"HID queue full")
+                break
             try:
                 with hid.owned_by(token):
                     reply = _handle_hid(request.app, json.loads(msg.data))
-            except (ValueError, KeyError, TypeError) as e:
+            except (ValueError, KeyError, TypeError, OverflowError) as e:
                 log.debug("無效的 HID 訊息 %r: %s", msg.data[:200], e)
                 continue
             if reply:
