@@ -27,6 +27,7 @@ PUBLIC_PATHS = ("/login",)
 NO_CACHE = {"Cache-Control": "no-store"}
 # 禁止被任何頁面以框架嵌入：同站的其他來源嵌入時 Cookie 照樣送出，可誘騙操作者把點擊與按鍵送到被控端
 NO_FRAMING = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY"}
+BODY_TIMEOUT = 15  # 秒；讀取請求內容的時限
 WS_SESSION_ENDED = 4401  # WebSocket 關閉代碼：session 已登出或到期
 MAX_ANON_CONNECTIONS = 256  # 尚未出示有效 session 的連線上限，超過時關閉其中最舊的
 LOGIN_MAX_PENDING = 4  # 全域同時驗證中的登入上限，超過直接拒絕而不排隊
@@ -265,6 +266,14 @@ async def login_page(request):
     return web.FileResponse(STATIC / "login.html", headers=NO_CACHE)
 
 
+async def _read_body(read):
+    try:
+        async with asyncio.timeout(BODY_TIMEOUT):
+            return await read()
+    except TimeoutError:
+        raise web.HTTPRequestTimeout() from None
+
+
 async def login(request):
     app = request.app
     ip = _client_ip(request)
@@ -275,7 +284,7 @@ async def login(request):
     if not limiter.begin(ip):
         raise web.HTTPFound("/login?e=locked")
     try:
-        form = await request.post()
+        form = await _read_body(request.post)
         pw = str(form.get("password", ""))
         ok = await app[K_PWCHECK].verify(pw, app[K_PWHASH])
         if ok is None:
@@ -319,7 +328,7 @@ async def api_video(request):
     app = request.app
     video = app[K_VIDEO]
     try:
-        body = await request.json()
+        body = await _read_body(request.json)
         device = str(body.get("device", video.cfg.device))
         width, height, fps = int(body["width"]), int(body["height"]), int(body["fps"])
         bitrate = max(500, min(50000, int(body.get("bitrate", video.cfg.bitrate))))
