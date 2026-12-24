@@ -44,8 +44,29 @@ K_HID_WS = web.AppKey("hid_ws", dict)  # ws → 開啟它的 request
 
 
 def _same_origin(request):
+    """Origin 須與請求的主機及協定都相同；只比對主機的話，同一主機上偽造的 http 頁面也會通過。"""
     origin = request.headers.get("Origin")
-    return origin is None or urlsplit(origin).netloc == request.host
+    if origin is None:
+        return True
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    if parts.netloc != request.host:
+        return False
+    if parts.scheme == "https":
+        return True
+    # http 只在伺服器自己不做 TLS 時才可能是本站：明確設定 secure_cookie = false，
+    # 或直接從本機連線（瀏覽器在 localhost 的 http 下也接受 Secure Cookie）
+    cfg = request.app[K_CFG].server
+    return parts.scheme == "http" and not cfg.tls and (not cfg.secure_cookie or _is_loopback(parts.hostname))
+
+
+def _is_loopback(host):
+    if not host:
+        return False
+    ip = _parse_ip(host)
+    return host == "localhost" or host.endswith(".localhost") or (ip is not None and ip.is_loopback)
 
 
 def _parse_proxies(entries):
