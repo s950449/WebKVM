@@ -23,6 +23,8 @@ def main():
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for warning in auth.data_dir_warnings(args.data_dir):
+        logging.warning("%s", warning)
 
     if args.cmd == "passwd":
         pw = getpass.getpass("新密碼: ")
