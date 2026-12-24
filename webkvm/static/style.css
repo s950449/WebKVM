@@ -79,6 +79,7 @@ body.app { display: flex; flex-direction: column; overflow: hidden; }
   background: #000;
 }
 #screen { display: block; outline: none; touch-action: none; cursor: crosshair; image-rendering: auto; }
+#screen.stale { opacity: 0.5; }
 #screen.captured { box-shadow: 0 0 0 1px var(--accent); }
 
 #overlay, #hint {

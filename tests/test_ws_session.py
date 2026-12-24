@@ -297,3 +297,57 @@ def test_invalid_hid_message_is_ignored(tmp_path, monkeypatch, bad):
             pass
 
     _run(tmp_path, monkeypatch, scenario)
+
+
+def _held(hid):
+    return sorted(h[0] for h in hid._held)
+
+
+def test_disconnect_keeps_keys_held_by_other_connection(tmp_path, monkeypatch):
+    async def scenario(app, client):
+        hid = app[server.K_HID]
+        token = app[server.K_SESSIONS].create()
+        wa = await client.ws_connect("/ws/hid", headers=_cookie(token))
+        wb = await client.ws_connect("/ws/hid", headers=_cookie(token))
+        await wa.send_json({"t": "kd", "c": 4})
+        await wb.send_json({"t": "kd", "c": 5})
+        await wb.send_json({"t": "ma", "x": 1, "y": 2, "b": 1})
+        await _until(lambda: hid._buttons == 1 and _held(hid) == [4, 5])
+        await wb.close()
+        await _until(lambda: _held(hid) == [4])
+        assert hid._buttons == 0
+        await wa.send_json({"t": "release", "all": True})
+        await _until(lambda: _held(hid) == [])
+
+    _run(tmp_path, monkeypatch, scenario)
+
+
+def test_silent_browser_releases_held_keys(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "HID_SILENCE", 0.2)
+
+    async def scenario(app, client):
+        hid = app[server.K_HID]
+        token = app[server.K_SESSIONS].create()
+        ws = await client.ws_connect("/ws/hid", headers=_cookie(token))
+        await ws.receive(timeout=4)
+        await ws.send_json({"t": "kd", "c": 4})
+        await asyncio.sleep(0.8)
+        assert _held(hid) == [4]  # 從未 ping 過的客戶端不適用
+        await ws.send_json({"t": "ping", "id": 1})
+        while (m := await ws.receive_json(timeout=4))["t"] == "status":
+            pass
+        assert m == {"t": "pong", "id": 1}
+        while (await ws.receive_json(timeout=4))["t"] != "released":
+            pass
+        assert _held(hid) == [] and not ws.closed
+
+    _run(tmp_path, monkeypatch, scenario)
+
+
+def test_session_probe(tmp_path, monkeypatch):
+    async def scenario(app, client):
+        assert (await client.get("/api/session")).status == 401
+        r = await client.get("/api/session", headers=_cookie(app[server.K_SESSIONS].create()))
+        assert r.status == 204
+
+    _run(tmp_path, monkeypatch, scenario)

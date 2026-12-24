@@ -7,6 +7,7 @@ import json
 import logging
 import pathlib
 import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
@@ -32,6 +33,7 @@ NO_FRAMING = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Opti
 BODY_TIMEOUT = 15  # 秒；讀取請求內容的時限
 WS_SESSION_ENDED = 4401  # WebSocket 關閉代碼：session 已登出或到期
 MAX_ANON_CONNECTIONS = 256  # 尚未出示有效 session 的連線上限，超過時關閉其中最舊的
+HID_SILENCE = 3.0  # 瀏覽器按著按鍵卻這麼久沒有任何訊息（正常每秒 ping 一次），視為斷線並放開
 LOGIN_MAX_PENDING = 4  # 全域同時驗證中的登入上限，超過直接拒絕而不排隊
 HID_MAX_PENDING = 50000  # HID 佇列上限（見 CH9329.overfilled_by）；約 250 萬字，正常使用不會達到
 STATUS_SEND_TIMEOUT = 5  # 秒；HID 連線超過這個時間仍收不下狀態就中斷
@@ -314,6 +316,11 @@ async def logout(request):
 
 # ---------- API ----------
 
+async def api_session(request):
+    """瀏覽器重連失敗時用來分辨「session 已失效」與「伺服器離線」，不碰任何裝置。"""
+    return web.Response(status=204, headers=NO_CACHE)
+
+
 async def api_state(request):
     video = request.app[K_VIDEO]
     desc = video.describe()
@@ -334,6 +341,7 @@ async def api_video(request):
         device = str(body.get("device", video.cfg.device))
         width, height, fps = int(body["width"]), int(body["height"]), int(body["fps"])
         bitrate = max(500, min(50000, int(body.get("bitrate", video.cfg.bitrate))))
+        auto = bool(body.get("auto_bitrate", video.cfg.auto_bitrate))
     except (ValueError, KeyError, TypeError):
         raise web.HTTPBadRequest(text="參數錯誤")
 
@@ -349,6 +357,7 @@ async def api_video(request):
         raise web.HTTPUnauthorized()
     c = video.cfg
     c.device, c.width, c.height, c.fps, c.bitrate = device, width, height, fps, bitrate
+    c.auto_bitrate = auto
     config.save_state(app[K_CFG], app[K_DATA])
     video.restart()
     return web.json_response(video.describe())
@@ -366,7 +375,7 @@ def _session_ws(body):
     async def handler(request):
         sessions = request.app[K_SESSIONS]
         token = request.cookies.get(COOKIE)
-        ws = web.WebSocketResponse(heartbeat=20)
+        ws = web.WebSocketResponse(heartbeat=20, compress=False)  # 影音已壓縮過，再壓只會浪費時間
         await ws.prepare(request)
         if sessions.valid(token):  # 握手期間可能已登出
             task = asyncio.create_task(body(request, ws))
@@ -377,6 +386,8 @@ def _session_ws(body):
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise  # 被取消的是 handler 本身（例如伺服器關閉），不是 session 結束
+            except ConnectionError as e:
+                log.debug("WebSocket 已中斷: %s", e)
             finally:
                 sessions.unwatch(token, cancel)
         if not sessions.valid(token):
@@ -388,20 +399,20 @@ def _session_ws(body):
 
 @_session_ws
 async def ws_video(request, ws):
-    await _stream_ws(ws, request.app[K_VIDEO])
+    video = request.app[K_VIDEO]
+    await _stream_ws(ws, video, video.subscribe(av1=request.query.get("av1") != "0"))
 
 
 @_session_ws
 async def ws_audio(request, ws):
-    await _stream_ws(ws, request.app[K_AUDIO])
+    audio = request.app[K_AUDIO]
+    await _stream_ws(ws, audio, audio.subscribe())
 
 
-async def _stream_ws(ws, pipeline: FFmpegPipeline):
-    client = pipeline.subscribe()
-
+async def _stream_ws(ws, pipeline: FFmpegPipeline, client):
     async def pump():
         while True:
-            item = await client.queue.get()
+            item = await client.next()
             if isinstance(item, str):
                 await ws.send_str(item)
             else:
@@ -409,8 +420,13 @@ async def _stream_ws(ws, pipeline: FFmpegPipeline):
 
     sender = asyncio.create_task(pump())
     try:
-        async for _ in ws:
-            pass
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            try:
+                pipeline.on_message(client, json.loads(msg.data))
+            except (ValueError, KeyError, TypeError, OverflowError) as e:
+                log.debug("無效的串流訊息 %r: %s", msg.data[:200], e)
     finally:
         sender.cancel()
         with contextlib.suppress(asyncio.CancelledError, ConnectionError):
@@ -437,9 +453,11 @@ async def ws_mic(request, ws):
         await mic.close(session)
 
 
-def _handle_hid(app, m):
+def _handle_hid(app, m, source):
     hid = app[K_HID]
     t = m["t"]
+    if t == "ping":
+        return {"t": "pong", "id": m["id"]}
     if t == "kd":
         hid.key(m["c"], True)
     elif t == "ku":
@@ -455,7 +473,10 @@ def _handle_hid(app, m):
     elif t == "txt":
         return {"t": "typed", "skipped": hid.type_text(m["s"])}
     elif t == "release":
-        hid.release_all()
+        if m.get("all"):
+            hid.release_all()
+        else:
+            hid.release_owned(source)
     elif t == "jiggle":
         on = bool(m["on"])
         hid.set_jiggle(on)
@@ -470,6 +491,18 @@ async def ws_hid(request, ws):
     token = request.cookies.get(COOKIE)
     clients = request.app[K_HID_WS]
     clients[ws] = request
+    last_seen = None  # 收到第一個 ping 後才開始計時
+
+    async def release_when_silent():
+        while True:
+            await asyncio.sleep(0.5)
+            if last_seen and time.monotonic() - last_seen > HID_SILENCE and hid.holding(ws):
+                log.info("瀏覽器沒有回應，放開它按住的按鍵")
+                hid.release_owned(ws)
+                # 若只是短暫停頓，讓畫面上的按鍵狀態一致。shield 的原因見 _send_or_abort：等待中的傳送不可取消
+                await asyncio.shield(_send_or_abort(ws, request, {"t": "released"}))
+
+    watchdog = asyncio.create_task(release_when_silent())
     try:
         await ws.send_json({"t": "status", **hid.status()})
         async for msg in ws:
@@ -480,20 +513,24 @@ async def ws_hid(request, ws):
                 await ws.close(code=WSCloseCode.TRY_AGAIN_LATER, message=b"HID queue full")
                 break
             try:
-                with hid.owned_by(token):
-                    reply = _handle_hid(request.app, json.loads(msg.data))
+                m = json.loads(msg.data)
+                if last_seen or m["t"] == "ping":
+                    last_seen = time.monotonic()
+                with hid.owned_by(token, ws):
+                    reply = _handle_hid(request.app, m, ws)
             except (ValueError, KeyError, TypeError, OverflowError) as e:
                 log.debug("無效的 HID 訊息 %r: %s", msg.data[:200], e)
                 continue
             if reply:
                 await ws.send_json(reply)
     finally:
+        watchdog.cancel()
         clients.pop(ws, None)
-        hid.release_owned(token)  # 送出的報告不屬於任何 session，不會被 discard() 清掉
+        hid.release_owned(ws)  # 送出的報告不屬於任何 session，不會被 discard() 清掉
 
 
-async def _send_status(ws, request, st):
-    """把狀態送給單一連線；對方遲遲不讀取時中斷該連線。
+async def _send_or_abort(ws, request, msg):
+    """把訊息送給單一連線；對方遲遲不讀取時中斷該連線。
 
     逾時用中斷連線而不是取消來結束等待：aiohttp 同一連線的所有寫入共用一個 drain future，
     取消其中一個等待者會連帶取消其他等待者。
@@ -505,7 +542,7 @@ async def _send_status(ws, request, st):
     timer = asyncio.get_running_loop().call_later(STATUS_SEND_TIMEOUT, abort)
     try:
         with contextlib.suppress(ConnectionError, RuntimeError):
-            await ws.send_json({"t": "status", **st})
+            await ws.send_json(msg)
     finally:
         timer.cancel()
 
@@ -520,7 +557,7 @@ async def _status_broadcaster(app):
             last = st
             # 各連線用獨立的 task 送出且不等待，單一連線卡住或被取消都不影響其他人
             for ws, request in app[K_HID_WS].items():
-                task = asyncio.create_task(_send_status(ws, request, st))
+                task = asyncio.create_task(_send_or_abort(ws, request, {"t": "status", **st}))
                 sends.add(task)
                 task.add_done_callback(sends.discard)
 
@@ -529,6 +566,12 @@ async def _jiggler(app):
     while True:
         await asyncio.sleep(1)
         app[K_HID].jiggle_tick()
+
+
+async def _video_ticker(app):
+    while True:
+        await asyncio.sleep(1)
+        app[K_VIDEO].tick()
 
 
 async def _session_reaper(app):
@@ -540,7 +583,7 @@ async def _session_reaper(app):
 
 async def _lifecycle(app):
     app[K_HID].start()
-    tasks = [asyncio.create_task(f(app)) for f in (_status_broadcaster, _jiggler, _session_reaper)]
+    tasks = [asyncio.create_task(f(app)) for f in (_status_broadcaster, _jiggler, _video_ticker, _session_reaper)]
     yield
     for task in tasks:
         task.cancel()
@@ -575,6 +618,7 @@ def create_app(cfg, data_dir, pw_hash, secure):
         web.get("/login", login_page),
         web.post("/login", login),
         web.post("/logout", logout),
+        web.get("/api/session", api_session),
         web.get("/api/state", api_state),
         web.post("/api/video", api_video),
         web.get("/ws/video", ws_video),
