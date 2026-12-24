@@ -14,11 +14,13 @@ CMD_GET_INFO = 0x01
 CMD_KB_GENERAL = 0x02
 CMD_MS_ABS = 0x04
 CMD_MS_REL = 0x05
+TEXT = None  # 佇列中的文字項目：data 為每字 2 bytes（修飾鍵、按鍵），送出時才展開成按下與放開
 
 ABS_MAX = 4095
 POLL_INTERVAL = 1.0
 JIGGLE_MIN, JIGGLE_MAX = 5, 3600
 MAX_TEXT = 5000
+MAX_REL = 4096  # 單一相對移動訊息的最大位移；每 127 要送一筆，不設限會卡住 event loop
 
 # US 鍵盤配置下的 ASCII → (HID usage, 是否需要 Shift)
 _SHIFT_DIGITS = ")!@#$%^&*("
@@ -67,8 +69,11 @@ class CH9329:
         self.baud = baud
         self.addr = address
         self._cv = threading.Condition()
-        self._items = deque()  # (cmd, data, owner)
+        self._items = deque()  # (cmd, data, owner, src)；src 見 _mouse_src
         self._move = None  # 只保留最新一筆尚未送出的滑鼠移動
+        self._typed = 0  # 佇列最前面的文字項目已送出幾筆報告
+        self._weight = 0  # _items 中文字項目的 data 總長度
+        self._sent_pos = None  # 最後實際送出的絕對座標
         self._ser = None
         self._open_err = None
         self._stop = threading.Event()
@@ -83,6 +88,7 @@ class CH9329:
         self._buttons = 0
         self._pos = (ABS_MAX // 2, ABS_MAX // 2)
         self._abs = True
+        self._mouse_src = None  # 目前的位置與按鍵狀態是由哪個 owner 設定的
         self._owner = None
         self._last_input = time.monotonic()
         self._thread = threading.Thread(target=self._run, name="ch9329", daemon=True)
@@ -103,6 +109,11 @@ class CH9329:
         with self._cv:
             return dict(self._status)
 
+    def pending(self):
+        """佇列的大小：每個項目算 1，文字另外每 50 字算 1，大致與佔用的記憶體成正比。"""
+        with self._cv:
+            return len(self._items) + self._weight // 100
+
     @contextlib.contextmanager
     def owned_by(self, owner):
         """區塊內送出的輸入都標記為 owner 所有，之後可用 discard(owner) 清掉。區塊內不可 await。"""
@@ -113,21 +124,46 @@ class CH9329:
             self._owner = None
 
     def discard(self, owner):
-        """丟棄 owner 尚未送出的輸入，其他人的保留。"""
+        """丟棄 owner 尚未送出的輸入，其他人的保留。
+
+        其他人的滾輪訊息會沿用當時的位置與按鍵；若那是 owner 設定的，改成放開並停在前一個位置，
+        否則 owner 沒送出的點擊會跟著別人的滾輪送出去。
+        """
         with self._cv:
-            dropped = {i[0] for i in self._items if i[2] == owner}
-            self._items = deque(i for i in self._items if i[2] != owner)
-            if self._move and self._move[2] == owner:
-                dropped.add(self._move[0])
-                self._move = None
+            queued = list(self._items) + ([self._move] if self._move else [])
+            kept, dropped, pos = [], set(), self._sent_pos
+            for cmd, data, own, src in queued:
+                if own == owner:
+                    dropped.add(cmd)
+                    continue
+                if src == owner and cmd in (CMD_MS_ABS, CMD_MS_REL):
+                    dropped.add(cmd)
+                    if cmd == CMD_MS_ABS:
+                        data = self._abs_report(*(pos or self._report_pos(data)), 0, data[6])
+                    else:
+                        data = bytes([data[0], 0]) + data[2:]
+                if cmd == CMD_MS_ABS:
+                    pos = self._report_pos(data)
+                kept.append((cmd, data, own, src))
+            if self._items and self._items[0][2] == owner:
+                self._typed = 0
+            self._move = kept.pop() if self._move and self._move[2] != owner else None
+            self._items = deque(kept)
+            self._weight = sum(len(i[1]) for i in kept if i[0] is TEXT)
+        if self._mouse_src == owner:
+            if self._buttons:
+                dropped.add(CMD_MS_ABS if self._abs else CMD_MS_REL)
+                self._buttons = 0
+            if CMD_MS_ABS in dropped:
+                self._pos = pos or self._pos
         # 丟掉的可能包含「放開滑鼠鍵」，補送目前的按鍵狀態以免卡住；
         # 鍵盤不必補，連線結束時的 release_all() 一定會送出全部放開
         if CMD_MS_ABS in dropped:
-            x, y = self._pos
-            b = self._buttons if self._abs else 0
-            self._submit(CMD_MS_ABS, bytes([0x02, b, x & 0xFF, x >> 8, y & 0xFF, y >> 8, 0]))
+            self._submit(CMD_MS_ABS, self._abs_report(*self._pos, self._buttons if self._abs else 0),
+                         src=self._mouse_src)
         if CMD_MS_REL in dropped:
-            self._submit(CMD_MS_REL, bytes([0x01, 0 if self._abs else self._buttons, 0, 0, 0]))
+            self._submit(CMD_MS_REL, bytes([0x01, 0 if self._abs else self._buttons, 0, 0, 0]),
+                         src=self._mouse_src)
 
     def key(self, usage, down):
         usage = int(usage) & 0xFF
@@ -157,6 +193,7 @@ class CH9329:
     def type_text(self, text):
         """以 US 鍵盤配置逐字輸入，回傳略過的字元數。"""
         skipped = 0
+        keys = bytearray()
         for ch in str(text)[:MAX_TEXT]:
             if ch == "\r":
                 continue
@@ -165,8 +202,9 @@ class CH9329:
                 skipped += 1
                 continue
             usage, shift = k
-            self._send_kb(0x02 if shift else 0, [usage])
-            self._send_kb(0, [])
+            keys += bytes([0x02 if shift else 0, usage])
+        if keys:
+            self._submit(TEXT, bytes(keys))
         self._send_kb(self._mods, self._keys)
         return skipped
 
@@ -176,25 +214,33 @@ class CH9329:
         if self._buttons:
             self._buttons = 0
             if self._abs:
-                self.mouse_abs(*self._pos, 0)
+                self._mouse_abs(*self._pos, 0, 0, self._mouse_src)
             else:
-                self.mouse_rel(0, 0, 0)
+                self._mouse_rel(0, 0, 0, 0, self._mouse_src)
 
     def mouse_abs(self, x, y, buttons, wheel=0):
+        self._mouse_abs(x, y, buttons, wheel, self._owner)
+
+    def _mouse_abs(self, x, y, buttons, wheel, src):
         x = max(0, min(ABS_MAX, int(x)))
         y = max(0, min(ABS_MAX, int(y)))
         buttons = int(buttons) & 0x07
         coalesce = wheel == 0 and buttons == self._buttons and self._abs
-        self._pos, self._buttons, self._abs = (x, y), buttons, True
-        data = bytes([0x02, buttons, x & 0xFF, x >> 8, y & 0xFF, y >> 8, _s8(wheel)])
-        self._submit(CMD_MS_ABS, data, coalesce)
+        data = self._abs_report(x, y, buttons, _s8(wheel))
+        self._pos, self._buttons, self._abs, self._mouse_src = (x, y), buttons, True, src
+        self._submit(CMD_MS_ABS, data, coalesce, src)
 
     def mouse_rel(self, dx, dy, buttons, wheel=0):
-        dx, dy, buttons = int(dx), int(dy), int(buttons) & 0x07
-        self._buttons, self._abs = buttons, False
+        self._mouse_rel(dx, dy, buttons, wheel, self._owner)
+
+    def _mouse_rel(self, dx, dy, buttons, wheel, src):
+        dx = max(-MAX_REL, min(MAX_REL, int(dx)))
+        dy = max(-MAX_REL, min(MAX_REL, int(dy)))
+        buttons = int(buttons) & 0x07
+        self._buttons, self._abs, self._mouse_src = buttons, False, src
         while True:
             sx, sy = max(-127, min(127, dx)), max(-127, min(127, dy))
-            self._submit(CMD_MS_REL, bytes([0x01, buttons, _s8(sx), _s8(sy), _s8(wheel)]))
+            self._submit(CMD_MS_REL, bytes([0x01, buttons, _s8(sx), _s8(sy), _s8(wheel)]), src=src)
             dx, dy, wheel = dx - sx, dy - sy, 0
             if not dx and not dy:
                 break
@@ -202,9 +248,9 @@ class CH9329:
     def mouse_wheel(self, steps):
         steps = max(-127, min(127, int(steps)))
         if self._abs:
-            self.mouse_abs(*self._pos, self._buttons, steps)
+            self._mouse_abs(*self._pos, self._buttons, steps, self._mouse_src)
         else:
-            self.mouse_rel(0, 0, self._buttons, steps)
+            self._mouse_rel(0, 0, self._buttons, steps, self._mouse_src)
 
     def set_jiggle(self, on):
         self._last_input = time.monotonic()
@@ -227,34 +273,60 @@ class CH9329:
 
     # ---------- 內部 ----------
 
+    @staticmethod
+    def _abs_report(x, y, buttons, wheel=0):
+        return bytes([0x02, buttons, x & 0xFF, x >> 8, y & 0xFF, y >> 8, wheel])
+
+    @staticmethod
+    def _report_pos(data):
+        return data[2] | data[3] << 8, data[4] | data[5] << 8
+
     def _send_kb(self, mods, keys):
         data = bytes([mods & 0xFF, 0] + list(keys[:6]) + [0] * (6 - len(keys[:6])))
         self._submit(CMD_KB_GENERAL, data)
 
-    def _submit(self, cmd, data, coalesce=False):
+    def _submit(self, cmd, data, coalesce=False, src=None):
         self._last_input = time.monotonic()
         with self._cv:
             if not self._status["serial"]:
                 return
             if coalesce:
-                self._move = (cmd, data, self._owner)
+                self._move = (cmd, data, self._owner, src)
             else:
                 if self._move:
                     self._items.append(self._move)
                     self._move = None
-                self._items.append((cmd, data, self._owner))
+                self._items.append((cmd, data, self._owner, src))
+                if cmd is TEXT:
+                    self._weight += len(data)
             self._cv.notify()
 
     def _take(self, timeout):
         with self._cv:
             if not self._items and self._move is None and timeout > 0:
                 self._cv.wait(timeout)
-            if self._items:
-                return self._items.popleft()
-            if self._move:
-                m, self._move = self._move, None
-                return m
-            return None
+            item = None
+            if self._items and self._items[0][0] is TEXT:
+                item = self._next_key()
+            elif self._items:
+                item = self._items.popleft()
+            elif self._move:
+                item, self._move = self._move, None
+            if item and item[0] == CMD_MS_ABS:
+                self._sent_pos = self._report_pos(item[1])
+            return item
+
+    def _next_key(self):
+        """取出最前面文字項目的下一筆報告：每字先按下再放開。"""
+        _, data, owner, src = self._items[0]
+        i, release = divmod(self._typed, 2)
+        self._typed += 1
+        if release and 2 * i + 2 >= len(data):
+            self._items.popleft()
+            self._typed = 0
+            self._weight -= len(data)
+        mods, usage = (0, 0) if release else data[2 * i:2 * i + 2]
+        return CMD_KB_GENERAL, bytes([mods, 0, usage, 0, 0, 0, 0, 0]), owner, src
 
     def _set(self, **kw):
         with self._cv:
@@ -285,6 +357,7 @@ class CH9329:
             self._ser = None
         with self._cv:
             self._items.clear()
+            self._typed = self._weight = 0
             self._move = None
             self._status.update(serial=False, chip=False, usb=False)
 

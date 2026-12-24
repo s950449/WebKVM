@@ -8,7 +8,7 @@ import time
 from unittest import mock
 
 import pytest
-from aiohttp import WSMsgType, WSServerHandshakeError
+from aiohttp import WSCloseCode, WSMsgType, WSServerHandshakeError
 from aiohttp.test_utils import TestClient, TestServer
 
 from webkvm import config, server
@@ -189,7 +189,7 @@ def test_only_ended_sessions_input_is_dropped(tmp_path, monkeypatch, disconnect_
         if not disconnect_first:
             await _closed(wa)
         await _until(lambda: len(app[server.K_HID_WS]) == 1)
-        assert hid._items[-1] == (CMD_KB_GENERAL, bytes(8), None)  # 最後放開所有按鍵
+        assert hid._items[-1][:3] == (CMD_KB_GENERAL, bytes(8), None)  # 最後放開所有按鍵
 
     _run(tmp_path, monkeypatch, scenario)
 
@@ -268,5 +268,32 @@ def test_discard_resends_dropped_button_release():
         chip._items.clear()  # 「按下」已送出
         chip.mouse_abs(10, 20, 0)
     chip.discard("a")
-    (cmd, data, owner), = chip._items
+    (cmd, data, owner, _), = chip._items
     assert (cmd, data[1], owner) == (CMD_MS_ABS, 0, None)
+
+
+def test_client_that_overfills_hid_queue_is_disconnected(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "HID_MAX_PENDING", 500)
+
+    async def scenario(app, client):
+        hid = app[server.K_HID]
+        ws = await client.ws_connect("/ws/hid", headers=_cookie(app[server.K_SESSIONS].create()))
+        for _ in range(50):
+            await ws.send_json({"t": "txt", "s": "a" * 5000})
+        assert await _closed(ws) == WSCloseCode.TRY_AGAIN_LATER
+        assert 500 <= hid.pending() < 700
+        await _until(lambda: not app[server.K_HID_WS])
+
+    _run(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("bad", ['{"t":"mr","dx":Infinity,"dy":0}', '{"t":"ma","x":"zz","y":0}', "[]", "{}"])
+def test_invalid_hid_message_is_ignored(tmp_path, monkeypatch, bad):
+    async def scenario(app, client):
+        ws = await client.ws_connect("/ws/hid", headers=_cookie(app[server.K_SESSIONS].create()))
+        await ws.send_str(bad)
+        await ws.send_json({"t": "txt", "s": "a"})
+        while (await ws.receive_json(timeout=4))["t"] != "typed":
+            pass
+
+    _run(tmp_path, monkeypatch, scenario)

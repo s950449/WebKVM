@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from webkvm.ch9329 import CH9329, CH9329Error, CMD_GET_INFO, CMD_MS_REL
+from webkvm.ch9329 import CH9329, CH9329Error, CMD_GET_INFO, CMD_KB_GENERAL, CMD_MS_ABS, CMD_MS_REL, MAX_REL
 
 
 def response(command, data, address=0):
@@ -52,9 +52,9 @@ class JiggleTests(unittest.TestCase):
         self.assertTrue(self.chip.jiggle_tick(now=60.0))
         items = list(self.chip._items)
         self.assertEqual([c for c, *_ in items], [CMD_MS_REL, CMD_MS_REL])
-        dx = [d[2] - 256 if d[2] > 127 else d[2] for _, d, _ in items]
+        dx = [d[2] - 256 if d[2] > 127 else d[2] for _, d, *_ in items]
         self.assertEqual(sum(dx), 0)
-        self.assertTrue(all(d[1] == 0 for _, d, _ in items))
+        self.assertTrue(all(d[1] == 0 for _, d, *_ in items))
         self.assertFalse(self.chip.jiggle_tick(now=61.0))  # 剛移動過，重新計時
 
     def test_skips_when_not_idle_disabled_or_unplugged(self):
@@ -80,6 +80,193 @@ class JiggleTests(unittest.TestCase):
 
     def test_interval_is_clamped(self):
         self.assertEqual(CH9329(jiggle_interval=1).status()["jiggle_interval"], 5)
+
+
+class RelativeMouseTests(unittest.TestCase):
+    def setUp(self):
+        self.chip = CH9329()
+        self.chip._set(serial=True)
+
+    def _total(self):
+        moves = [d for c, d, *_ in self.chip._items if c == CMD_MS_REL]
+        return tuple(sum(d[i] - 256 if d[i] > 127 else d[i] for d in moves) for i in (2, 3))
+
+    def test_huge_move_is_clamped(self):
+        self.chip.mouse_rel(10**18, -10**18, 0)
+        self.assertEqual(self._total(), (MAX_REL, -MAX_REL))
+        self.assertLessEqual(len(self.chip._items), 33)
+
+    def test_normal_move_is_unchanged(self):
+        self.chip.mouse_rel(300, -5, 1)
+        self.assertEqual(self._total(), (300, -5))
+
+
+class DiscardMouseTests(unittest.TestCase):
+    """session 結束後，它尚未送出的滑鼠按下不得以任何形式送到被控端。"""
+
+    def setUp(self):
+        self.chip = CH9329()
+        self.chip._set(serial=True)
+
+    def _as(self, owner, method, *args):
+        with self.chip.owned_by(owner):
+            getattr(self.chip, method)(*args)
+
+    def _send(self):
+        """取出所有待送項目，回傳滑鼠報告的 (按鍵, x, y, 滾輪)；相對模式沒有座標。"""
+        sent = []
+        while item := self.chip._take(0):
+            cmd, d = item[:2]
+            if cmd == CMD_MS_ABS:
+                sent.append((d[1], *CH9329._report_pos(d), d[6]))
+            elif cmd == CMD_MS_REL:
+                sent.append((d[1], None, None, d[4]))
+        return sent
+
+    def test_unsent_press_is_not_resent(self):
+        self._as("a", "mouse_abs", 10, 20, 0)
+        self._send()
+        self._as("a", "mouse_abs", 500, 600, 1)
+        self.chip.discard("a")
+        self.chip.release_all()
+        self.assertEqual(set(self._send()), {(0, 10, 20, 0)})
+
+    def test_unsent_press_does_not_travel_with_others_wheel(self):
+        self._as("a", "mouse_abs", 10, 20, 0)
+        self._send()
+        self._as("a", "mouse_abs", 500, 600, 1)
+        self._as("b", "mouse_wheel", 1)
+        self.chip.discard("a")
+        self.assertEqual(self._send(), [(0, 10, 20, 1), (0, 10, 20, 0)])
+
+    def test_unsent_relative_press_does_not_travel_with_others_wheel(self):
+        self._as("a", "mouse_rel", 0, 0, 1)
+        self._as("b", "mouse_wheel", 1)
+        self.chip.discard("a")
+        self.assertEqual(self._send(), [(0, None, None, 1), (0, None, None, 0)])
+
+    def test_dropped_release_is_replaced_at_last_sent_position(self):
+        self._as("a", "mouse_abs", 10, 20, 1)
+        self._send()
+        self._as("a", "mouse_abs", 500, 600, 1)
+        self._as("a", "mouse_abs", 500, 600, 0)
+        self.chip.discard("a")
+        self.assertEqual(self._send(), [(0, 10, 20, 0)])
+
+    def test_others_own_press_is_kept(self):
+        self._as("a", "mouse_abs", 10, 20, 1)
+        self._as("b", "mouse_abs", 30, 40, 1)
+        self._as("b", "mouse_abs", 50, 60, 1)
+        self._as("b", "mouse_wheel", 1)
+        self.chip.discard("a")
+        self.assertEqual(self._send(), [(1, 50, 60, 0), (1, 50, 60, 1), (1, 50, 60, 0)])
+        self.assertEqual(self.chip._buttons, 1)
+
+    def test_coalesced_move_of_others_is_kept(self):
+        self._as("a", "mouse_abs", 10, 20, 1)
+        self._as("b", "mouse_abs", 30, 40, 0)
+        self._as("b", "mouse_abs", 50, 60, 0)
+        self.chip.discard("a")
+        self.assertEqual(self._send(), [(0, 30, 40, 0), (0, 50, 60, 0), (0, 50, 60, 0)])
+
+    def test_held_button_survives_serial_reconnect(self):
+        self._as("a", "mouse_abs", 10, 20, 1)
+        self.chip._close_serial()
+        self.chip._set(serial=True)
+        self._as("a", "mouse_wheel", 1)
+        self.assertEqual(self._send(), [(1, 10, 20, 1)])
+
+    def test_malformed_message_does_not_take_over_mouse_state(self):
+        self._as("a", "mouse_abs", 500, 600, 1)
+        with self.assertRaises(ValueError):
+            self._as("b", "mouse_abs", "zz", 0, 0)
+        self.chip.discard("a")
+        self.assertEqual({r[0] for r in self._send()}, {0})
+
+    def test_press_lost_with_serial_port_does_not_come_back(self):
+        self._as("a", "mouse_abs", 500, 600, 1)
+        self.chip._close_serial()
+        self.chip._set(serial=True)
+        self.chip.discard("a")
+        self._as("b", "mouse_wheel", 1)
+        self.assertEqual({r[0] for r in self._send()}, {0})
+
+    def test_ended_sessions_coalesced_move_is_dropped(self):
+        self._as("a", "mouse_abs", 10, 20, 0)
+        self._send()
+        self._as("a", "mouse_abs", 500, 600, 0)
+        self.chip.discard("a")
+        self.assertEqual(self._send(), [(0, 10, 20, 0)])
+
+    def test_release_stays_attributed_to_ended_session(self):
+        self._as("a", "mouse_abs", 10, 20, 1)
+        self._send()
+        self._as("a", "mouse_abs", 500, 600, 1)
+        self.chip.release_all()  # 另一條連線中斷
+        self.chip.discard("a")
+        self.assertEqual({r[:3] for r in self._send()}, {(0, 10, 20)})
+
+
+class TextTests(unittest.TestCase):
+    def setUp(self):
+        self.chip = CH9329()
+        self.chip._set(serial=True)
+
+    def _reports(self):
+        reports = []
+        while item := self.chip._take(0):
+            reports.append(item[:2])
+        return reports
+
+    @staticmethod
+    def _kb(mods=0, usage=0):
+        return CMD_KB_GENERAL, bytes([mods, 0, usage, 0, 0, 0, 0, 0])
+
+    def test_text_is_expanded_in_order(self):
+        self.chip.key(0xE0, True)
+        self.assertEqual(self.chip.type_text("aB\r中"), 1)
+        self.chip.key(0xE0, False)
+        self.assertEqual(self._reports(), [
+            self._kb(1), self._kb(0, 4), self._kb(), self._kb(2, 5), self._kb(), self._kb(1), self._kb()])
+        self.assertEqual(self.chip.pending(), 0)
+
+    def test_text_without_typable_characters(self):
+        self.assertEqual(self.chip.type_text("中"), 1)
+        self.assertEqual(self._reports(), [self._kb()])
+
+    def test_long_text_stays_small_in_queue(self):
+        for _ in range(100):
+            self.chip.type_text("a" * 5000)
+        self.assertEqual(len(self.chip._items), 200)
+        self.assertEqual(self.chip.pending(), 200 + 100 * 100)
+        self.assertEqual(len(self._reports()), 100 * 10001)
+        self.assertEqual(self.chip.pending(), 0)
+
+    def test_discard_in_the_middle_of_text(self):
+        for owner, text in (("a", "aaaa"), ("b", "bb")):
+            with self.chip.owned_by(owner):
+                self.chip.type_text(text)
+        for _ in range(3):
+            self.chip._take(0)
+        self.chip.discard("a")
+        self.assertEqual(self._reports(), [self._kb(0, 5), self._kb(), self._kb(0, 5), self._kb(), self._kb()])
+        self.assertEqual(self.chip.pending(), 0)
+
+    def test_discard_of_other_owner_keeps_typing_position(self):
+        for owner, text in (("a", "ab"), ("b", "zz")):
+            with self.chip.owned_by(owner):
+                self.chip.type_text(text)
+        self.chip._take(0)
+        self.chip.discard("b")
+        self.assertEqual(self._reports(), [self._kb(), self._kb(0, 5), self._kb(), self._kb()])
+
+    def test_serial_error_in_the_middle_of_text(self):
+        self.chip.type_text("abc")
+        self.chip._take(0)
+        self.chip._close_serial()
+        self.chip._set(serial=True)
+        self.chip.type_text("z")
+        self.assertEqual(self._reports(), [self._kb(0, 0x1D), self._kb(), self._kb()])
 
 
 if __name__ == "__main__":
