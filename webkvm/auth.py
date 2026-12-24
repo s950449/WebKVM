@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import os
 import re
 import secrets
@@ -11,6 +12,8 @@ import time
 
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
 MAX_FAILS, FAIL_WINDOW = 5, 300
+MAX_FAILS_SITE = 50  # 同一 IPv6 /48 的失敗上限
+NAT64 = ipaddress.ip_network("64:ff9b::/96")
 MAX_TRACKED_IPS = 10000  # LoginLimiter 最多記錄幾個 IP 的失敗，避免記憶體無限成長
 
 
@@ -96,43 +99,69 @@ class Sessions:
                 del self._watchers[token]
 
 
+def _limit_keys(ip):
+    """回傳 ip 要計入的 [(key, 失敗上限)]，第一個是客戶端本身。
+
+    IPv6 用戶通常至少拿到一整個 /64，可任意更換位址，所以以 /64 計；
+    持有更大網段的人可再更換 /64，另以 /48 設較寬的上限。
+    """
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return [(ip, MAX_FAILS)]
+    if addr.version == 6:
+        v4 = addr.ipv4_mapped
+        if v4 is None and int(addr) >> 32 == int(NAT64.network_address) >> 32:
+            v4 = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if v4 is None:
+            return [(str(ipaddress.ip_network((int(addr), n), strict=False)), limit)
+                    for n, limit in ((64, MAX_FAILS), (48, MAX_FAILS_SITE))]
+        addr = v4
+    return [(str(addr), MAX_FAILS)]
+
+
 class LoginLimiter:
-    """同一 IP 在 5 分鐘內失敗 5 次就暫時鎖定。"""
+    """同一 IP（IPv6 為同一 /64）在 5 分鐘內失敗 5 次就暫時鎖定；同一 IPv6 /48 合計 50 次。"""
 
     def __init__(self):
         self._fails = {}
         self._inflight = {}
 
-    def _recent(self, ip):
+    def _recent(self, key):
         now = time.time()
-        return [t for t in self._fails.get(ip, ()) if now - t < FAIL_WINDOW]
+        return [t for t in self._fails.get(key, ()) if now - t < FAIL_WINDOW]
 
     def blocked(self, ip):
-        return len(self._recent(ip)) + self._inflight.get(ip, 0) >= MAX_FAILS
+        return any(len(self._recent(key)) + self._inflight.get(key, 0) >= limit
+                   for key, limit in _limit_keys(ip))
 
     def begin(self, ip):
         """檢查並佔用一次嘗試名額（進行中的嘗試也算），已達上限回傳 False；回傳 True 時，嘗試結束後須呼叫 end()。"""
         if self.blocked(ip):
             return False
-        self._inflight[ip] = self._inflight.get(ip, 0) + 1
+        for key, _ in _limit_keys(ip):
+            self._inflight[key] = self._inflight.get(key, 0) + 1
         return True
 
     def end(self, ip):
-        n = self._inflight.get(ip, 0) - 1
-        if n > 0:
-            self._inflight[ip] = n
-        else:
-            self._inflight.pop(ip, None)
+        for key, _ in _limit_keys(ip):
+            n = self._inflight.get(key, 0) - 1
+            if n > 0:
+                self._inflight[key] = n
+            else:
+                self._inflight.pop(key, None)
 
     def fail(self, ip):
-        fails = self._recent(ip) + [time.time()]
-        self._fails.pop(ip, None)  # 重新插入，讓最久沒有失敗的 IP 排在最前面
-        if len(self._fails) >= MAX_TRACKED_IPS:
-            del self._fails[next(iter(self._fails))]
-        self._fails[ip] = fails
+        for key, _ in _limit_keys(ip):
+            fails = self._recent(key) + [time.time()]
+            self._fails.pop(key, None)  # 重新插入，讓最久沒有失敗的排在最前面
+            if len(self._fails) >= MAX_TRACKED_IPS:
+                del self._fails[next(iter(self._fails))]
+            self._fails[key] = fails
 
     def reset(self, ip):
-        self._fails.pop(ip, None)
+        """登入成功後清除該客戶端的紀錄；/48 的保留，以免別人的成功登入讓同網段的攻擊者重新計數。"""
+        self._fails.pop(_limit_keys(ip)[0][0], None)
 
     def purge(self):
         """移除已超過鎖定時間的紀錄（不再連線的 IP 不會觸發任何事件，須定期呼叫）。"""
