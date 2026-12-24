@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import secrets
+import shlex
 import socket
 import ssl
 import subprocess
@@ -70,6 +71,21 @@ def _replace_private(p, text):
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+def data_dir_warnings(data_dir):
+    """其他帳號能寫入資料目錄或密碼檔時，就能換掉登入密碼；回傳要提醒使用者的訊息。"""
+    warnings = []
+    for p in (data_dir, data_dir / "password"):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_mode & 0o022:
+            warnings.append(f"{p} 可被其他使用者寫入，對方可藉此更換登入密碼；請執行 chmod go-w {shlex.quote(str(p))}")
+        if st.st_uid not in (0, os.geteuid()):
+            warnings.append(f"{p} 屬於其他使用者 (uid {st.st_uid})，請確認這是你預期的設定")
+    return warnings
 
 
 def load_or_init_password(data_dir):
