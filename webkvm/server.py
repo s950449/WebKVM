@@ -30,7 +30,7 @@ NO_FRAMING = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Opti
 WS_SESSION_ENDED = 4401  # WebSocket 關閉代碼：session 已登出或到期
 MAX_ANON_CONNECTIONS = 256  # 尚未出示有效 session 的連線上限，超過時關閉其中最舊的
 LOGIN_MAX_PENDING = 4  # 全域同時驗證中的登入上限，超過直接拒絕而不排隊
-HID_MAX_PENDING = 50000  # HID 佇列上限（見 CH9329.pending）；約 250 萬字，正常使用不會達到
+HID_MAX_PENDING = 50000  # HID 佇列上限（見 CH9329.overfilled_by）；約 250 萬字，正常使用不會達到
 STATUS_SEND_TIMEOUT = 5  # 秒；HID 連線超過這個時間仍收不下狀態就中斷
 
 K_CFG = web.AppKey("cfg", config.Config)
@@ -464,7 +464,7 @@ async def ws_hid(request, ws):
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 continue
-            if hid.pending() >= HID_MAX_PENDING:
+            if hid.overfilled_by(token, HID_MAX_PENDING):
                 log.warning("HID 佇列已滿，中斷連線")
                 await ws.close(code=WSCloseCode.TRY_AGAIN_LATER, message=b"HID queue full")
                 break
@@ -478,7 +478,7 @@ async def ws_hid(request, ws):
                 await ws.send_json(reply)
     finally:
         clients.pop(ws, None)
-        hid.release_all()  # 不屬於任何 session，不會被 discard() 清掉
+        hid.release_owned(token)  # 送出的報告不屬於任何 session，不會被 discard() 清掉
 
 
 async def _send_status(ws, request, st):

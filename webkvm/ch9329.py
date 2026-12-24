@@ -69,7 +69,7 @@ class CH9329:
         self.baud = baud
         self.addr = address
         self._cv = threading.Condition()
-        self._items = deque()  # (cmd, data, owner, src)；src 見 _mouse_src
+        self._items = deque()  # (cmd, data, owner, src)；滑鼠的 src 見 _mouse_src，鍵盤的 src 是當時的 _held
         self._move = None  # 只保留最新一筆尚未送出的滑鼠移動
         self._typed = 0  # 佇列最前面的文字項目已送出幾筆報告
         self._weight = 0  # _items 中文字項目的 data 總長度
@@ -83,8 +83,7 @@ class CH9329:
                         "jiggle": bool(jiggle),
                         "jiggle_interval": max(JIGGLE_MIN, min(JIGGLE_MAX, int(jiggle_interval)))}
         # 以下狀態只會在 asyncio 執行緒上存取
-        self._mods = 0
-        self._keys = []
+        self._held = []  # 按住的鍵 (usage, owner)，依按下順序
         self._buttons = 0
         self._pos = (ABS_MAX // 2, ABS_MAX // 2)
         self._abs = True
@@ -114,6 +113,15 @@ class CH9329:
         with self._cv:
             return len(self._items) + self._weight // 100
 
+    def overfilled_by(self, owner, limit):
+        """佇列達到 limit 且 owner 佔了一成以上，或已達 limit 的兩倍；只中斷塞滿佇列的人，不牽連其他人。"""
+        total = self.pending()
+        if total < limit:
+            return False
+        with self._cv:
+            own = sum(1 + (len(i[1]) // 100 if i[0] is TEXT else 0) for i in self._items if i[2] == owner)
+        return own * 10 >= limit or total >= 2 * limit
+
     @contextlib.contextmanager
     def owned_by(self, owner):
         """區塊內送出的輸入都標記為 owner 所有，之後可用 discard(owner) 清掉。區塊內不可 await。"""
@@ -127,7 +135,7 @@ class CH9329:
         """丟棄 owner 尚未送出的輸入，其他人的保留。
 
         其他人的滾輪訊息會沿用當時的位置與按鍵；若那是 owner 設定的，改成放開並停在前一個位置，
-        否則 owner 沒送出的點擊會跟著別人的滾輪送出去。
+        否則 owner 沒送出的點擊會跟著別人的滾輪送出去。鍵盤報告同樣去掉 owner 按住的鍵。
         """
         with self._cv:
             queued = list(self._items) + ([self._move] if self._move else [])
@@ -142,22 +150,30 @@ class CH9329:
                         data = self._abs_report(*(pos or self._report_pos(data)), 0, data[6])
                     else:
                         data = bytes([data[0], 0]) + data[2:]
+                if cmd == CMD_KB_GENERAL and src:
+                    src = tuple(h for h in src if h[1] != owner)
+                    data = self._kb_report(src)
                 if cmd == CMD_MS_ABS:
                     pos = self._report_pos(data)
                 kept.append((cmd, data, own, src))
+            half_typed = False
             if self._items and self._items[0][2] == owner:
+                half_typed = self._typed % 2 == 1
                 self._typed = 0
             self._move = kept.pop() if self._move and self._move[2] != owner else None
+            if half_typed:  # 字已按下但還沒放開，後面若接著同一個字會被當成一直按著
+                kept.insert(0, (CMD_KB_GENERAL, bytes(8), None, ()))
             self._items = deque(kept)
             self._weight = sum(len(i[1]) for i in kept if i[0] is TEXT)
+        self._held = [h for h in self._held if h[1] != owner]
         if self._mouse_src == owner:
             if self._buttons:
                 dropped.add(CMD_MS_ABS if self._abs else CMD_MS_REL)
                 self._buttons = 0
-            if CMD_MS_ABS in dropped:
-                self._pos = pos or self._pos
+        if CMD_MS_ABS in dropped and (self._mouse_src == owner or not self._abs):
+            self._pos = pos or self._pos
         # 丟掉的可能包含「放開滑鼠鍵」，補送目前的按鍵狀態以免卡住；
-        # 鍵盤不必補，連線結束時的 release_all() 一定會送出全部放開
+        # 鍵盤不必補，連線結束時的 release_owned() 一定會送出目前按住的鍵
         if CMD_MS_ABS in dropped:
             self._submit(CMD_MS_ABS, self._abs_report(*self._pos, self._buttons if self._abs else 0),
                          src=self._mouse_src)
@@ -167,15 +183,12 @@ class CH9329:
 
     def key(self, usage, down):
         usage = int(usage) & 0xFF
-        if 0xE0 <= usage <= 0xE7:
-            bit = 1 << (usage - 0xE0)
-            self._mods = self._mods | bit if down else self._mods & ~bit
-        elif down:
-            if usage not in self._keys and len(self._keys) < 6:
-                self._keys.append(usage)
-        elif usage in self._keys:
-            self._keys.remove(usage)
-        self._send_kb(self._mods, self._keys)
+        if not down:
+            self._held = [h for h in self._held if h[0] != usage]
+        elif all(h[0] != usage for h in self._held) and (
+                0xE0 <= usage <= 0xE7 or sum(not 0xE0 <= h[0] <= 0xE7 for h in self._held) < 6):
+            self._held.append((usage, self._owner))
+        self._send_held()
 
     def combo(self, usages):
         """同時按下一組按鍵後全部放開，例如 Ctrl+Alt+Del。"""
@@ -188,7 +201,7 @@ class CH9329:
                 keys.append(u)
         self._send_kb(mods, keys)
         self._send_kb(0, [])
-        self._send_kb(self._mods, self._keys)
+        self._send_held()
 
     def type_text(self, text):
         """以 US 鍵盤配置逐字輸入，回傳略過的字元數。"""
@@ -205,12 +218,22 @@ class CH9329:
             keys += bytes([0x02 if shift else 0, usage])
         if keys:
             self._submit(TEXT, bytes(keys))
-        self._send_kb(self._mods, self._keys)
+        self._send_held()
         return skipped
 
+    def release_owned(self, owner):
+        """放開 owner 按住的鍵與滑鼠鍵，不影響其他人按住的。"""
+        self._held = [h for h in self._held if h[1] != owner]
+        self._send_held()
+        if self._mouse_src == owner:
+            self._release_buttons()
+
     def release_all(self):
-        self._mods, self._keys = 0, []
-        self._send_kb(0, [])
+        self._held = []
+        self._send_held()
+        self._release_buttons()
+
+    def _release_buttons(self):
         if self._buttons:
             self._buttons = 0
             if self._abs:
@@ -226,6 +249,8 @@ class CH9329:
         y = max(0, min(ABS_MAX, int(y)))
         buttons = int(buttons) & 0x07
         coalesce = wheel == 0 and buttons == self._buttons and self._abs
+        if not self._abs:
+            self._release_other_mode()
         data = self._abs_report(x, y, buttons, _s8(wheel))
         self._pos, self._buttons, self._abs, self._mouse_src = (x, y), buttons, True, src
         self._submit(CMD_MS_ABS, data, coalesce, src)
@@ -237,6 +262,8 @@ class CH9329:
         dx = max(-MAX_REL, min(MAX_REL, int(dx)))
         dy = max(-MAX_REL, min(MAX_REL, int(dy)))
         buttons = int(buttons) & 0x07
+        if self._abs:
+            self._release_other_mode()
         self._buttons, self._abs, self._mouse_src = buttons, False, src
         while True:
             sx, sy = max(-127, min(127, dx)), max(-127, min(127, dy))
@@ -244,6 +271,13 @@ class CH9329:
             dx, dy, wheel = dx - sx, dy - sy, 0
             if not dx and not dy:
                 break
+
+    def _release_other_mode(self):
+        """切換絕對／相對模式前先放開原模式按住的鍵；兩種報告各自保有按鍵狀態，否則會一直按著。"""
+        if self._buttons and self._abs:
+            self._submit(CMD_MS_ABS, self._abs_report(*self._pos, 0), src=self._mouse_src)
+        elif self._buttons:
+            self._submit(CMD_MS_REL, bytes([0x01, 0, 0, 0, 0]), src=self._mouse_src)
 
     def mouse_wheel(self, steps):
         steps = max(-127, min(127, int(steps)))
@@ -262,7 +296,7 @@ class CH9329:
         st = self.status()
         if not (st["jiggle"] and st["chip"] and st["usb"]):
             return False
-        if self._mods or self._keys or self._buttons:
+        if self._held or self._buttons:
             return False  # 使用者正按著按鍵或滑鼠鍵，不要插入移動
         if now - self._last_input < st["jiggle_interval"]:
             return False
@@ -280,6 +314,20 @@ class CH9329:
     @staticmethod
     def _report_pos(data):
         return data[2] | data[3] << 8, data[4] | data[5] << 8
+
+    @staticmethod
+    def _kb_report(held):
+        mods, keys = 0, []
+        for usage, _ in held:
+            if 0xE0 <= usage <= 0xE7:
+                mods |= 1 << (usage - 0xE0)
+            else:
+                keys.append(usage)
+        return bytes([mods, 0] + keys + [0] * (6 - len(keys)))
+
+    def _send_held(self):
+        held = tuple(self._held)
+        self._submit(CMD_KB_GENERAL, self._kb_report(held), src=held)
 
     def _send_kb(self, mods, keys):
         data = bytes([mods & 0xFF, 0] + list(keys[:6]) + [0] * (6 - len(keys[:6])))

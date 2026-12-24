@@ -67,9 +67,9 @@ class JiggleTests(unittest.TestCase):
         self.assertFalse(self.chip._items)
 
     def test_skips_while_key_or_button_held(self):
-        self.chip._keys = [0x04]
+        self.chip._held = [(0x04, None)]
         self.assertFalse(self.chip.jiggle_tick(now=120.0))
-        self.chip._keys, self.chip._buttons = [], 1
+        self.chip._held, self.chip._buttons = [], 1
         self.assertFalse(self.chip.jiggle_tick(now=120.0))
 
     def test_user_input_resets_idle_timer(self):
@@ -207,6 +207,88 @@ class DiscardMouseTests(unittest.TestCase):
         self.assertEqual({r[:3] for r in self._send()}, {(0, 10, 20)})
 
 
+class HeldKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.chip = CH9329()
+        self.chip._set(serial=True)
+
+    def _as(self, owner, method, *args):
+        with self.chip.owned_by(owner):
+            getattr(self.chip, method)(*args)
+
+    def _reports(self):
+        sent = []
+        while item := self.chip._take(0):
+            sent.append(item[1])
+        return sent
+
+    @staticmethod
+    def _kb(mods=0, *keys):
+        return bytes([mods, 0, *keys] + [0] * (6 - len(keys)))
+
+    def test_unsent_key_does_not_travel_with_others_input(self):
+        self._as("a", "key", 0x28, True)
+        self._as("a", "key", 0xE3, True)
+        self._as("b", "key", 0x04, True)
+        self._as("b", "combo", [0xE0, 0x05])
+        self.chip.discard("a")
+        self._as("b", "key", 0x04, False)
+        self.assertEqual(self._reports(), [
+            self._kb(0, 4), self._kb(1, 5), self._kb(), self._kb(0, 4), self._kb()])
+
+    def test_keys_of_two_sessions_combine(self):
+        self._as("a", "key", 0xE1, True)
+        self._as("b", "key", 0x04, True)
+        self._as("a", "key", 0x04, False)
+        self.assertEqual(self._reports(), [self._kb(2), self._kb(2, 4), self._kb(2)])
+
+    def test_disconnect_releases_only_own_keys_and_buttons(self):
+        self._as("a", "key", 0x28, True)
+        self._as("b", "key", 0x04, True)
+        self._as("b", "mouse_abs", 10, 20, 1)
+        self._reports()
+        self.chip.release_owned("a")
+        self.assertEqual(self._reports(), [self._kb(0, 4)])
+        self.assertEqual(self.chip._buttons, 1)
+        self.chip.release_owned("b")
+        self.assertEqual(self._reports(), [self._kb(), bytes([2, 0, 10, 0, 20, 0, 0])])
+
+    def test_half_typed_character_is_released_before_others_text(self):
+        self._as("a", "type_text", "a")
+        self._as("b", "type_text", "a")
+        self.assertEqual(self.chip._take(0)[1], self._kb(0, 4))
+        self.chip.discard("a")
+        self.assertEqual(self._reports(), [self._kb(), self._kb(0, 4), self._kb(), self._kb()])
+
+    def test_unsent_position_is_forgotten_after_others_relative_move(self):
+        self._as("a", "mouse_abs", 10, 20, 0)
+        self._reports()
+        self._as("a", "mouse_abs", 500, 600, 0)
+        self._as("b", "mouse_rel", 5, 0, 0)
+        self.chip.discard("a")
+        self.assertEqual(self._reports(), [bytes([1, 0, 5, 0, 0]), bytes([2, 0, 10, 0, 20, 0, 0])])
+
+    def test_only_the_session_that_filled_the_queue_is_blamed(self):
+        for _ in range(10):
+            self._as("a", "type_text", "x" * 5000)
+        self._as("b", "key", 0x04, True)
+        self.assertFalse(self.chip.overfilled_by("a", 2000))
+        self.assertTrue(self.chip.overfilled_by("a", 1000))
+        self.assertFalse(self.chip.overfilled_by("b", 1000))
+        self.assertTrue(self.chip.overfilled_by("b", 500))
+
+    def test_switching_mouse_mode_releases_held_button(self):
+        self.chip.mouse_rel(0, 0, 1)
+        self.chip.mouse_abs(10, 20, 0)
+        self.chip.mouse_abs(10, 20, 1)
+        self.chip.mouse_rel(5, 0, 1)
+        self.chip.mouse_rel(0, 0, 0)
+        self.assertEqual(self._reports(), [
+            bytes([1, 1, 0, 0, 0]), bytes([1, 0, 0, 0, 0]),
+            bytes([2, 0, 10, 0, 20, 0, 0]), bytes([2, 1, 10, 0, 20, 0, 0]),
+            bytes([2, 0, 10, 0, 20, 0, 0]), bytes([1, 1, 5, 0, 0]), bytes([1, 0, 0, 0, 0])])
+
+
 class TextTests(unittest.TestCase):
     def setUp(self):
         self.chip = CH9329()
@@ -249,7 +331,8 @@ class TextTests(unittest.TestCase):
         for _ in range(3):
             self.chip._take(0)
         self.chip.discard("a")
-        self.assertEqual(self._reports(), [self._kb(0, 5), self._kb(), self._kb(0, 5), self._kb(), self._kb()])
+        self.assertEqual(self._reports(), [
+            self._kb(), self._kb(0, 5), self._kb(), self._kb(0, 5), self._kb(), self._kb()])
         self.assertEqual(self.chip.pending(), 0)
 
     def test_discard_of_other_owner_keeps_typing_position(self):
