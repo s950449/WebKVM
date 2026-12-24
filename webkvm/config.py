@@ -27,7 +27,9 @@ class VideoConfig:
     fps: int = 60
     encoder: str = "qsv"    # qsv (AV1) | auto | vaapi | libx264
     bitrate: int = 8000     # kbps
-    gop: float = 1.0        # 關鍵影格間隔（秒），也是新觀看者最長的等待時間
+    auto_bitrate: bool = False  # 依網路狀況自動降低位元率，以 bitrate 為上限
+    gop: float = 1.0        # 關鍵影格間隔（秒）；keyframe_on_demand 生效時不使用
+    keyframe_on_demand: bool = True  # 平常用長 GOP，需要時才向 ffmpeg 要求關鍵影格；不支援時自動改用 gop
     vaapi_device: str = "/dev/dri/renderD128"
     qsv_device: str = "/dev/dri/renderD128"
 
@@ -84,7 +86,7 @@ def load(path):
 
 
 # WebUI 中調整的影像設定與防休眠開關存在 state.json，重啟後沿用
-VIDEO_STATE_KEYS = ("device", "width", "height", "fps", "bitrate")
+VIDEO_STATE_KEYS = ("device", "width", "height", "fps", "bitrate", "auto_bitrate")
 
 
 def load_state(cfg, data_dir):

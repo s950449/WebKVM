@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>WebKVM</title>
-<link rel="stylesheet" href="/static/style.css?v=2">
+<link rel="stylesheet" href="/static/style.css?v=3">
 </head>
 <body class="app">
 <header id="bar">
@@ -29,6 +29,7 @@
       <option value="20000">20 Mbps</option>
       <option value="30000">30 Mbps</option>
     </select>
+    <button id="btn-auto" aria-pressed="false" title="網路壅塞時自動降低位元率，以左邊的設定為上限（影響所有觀看者）">自動位元率</button>
     <select id="sel-mouse" title="滑鼠模式">
       <option value="abs">絕對滑鼠</option>
       <option value="rel">相對滑鼠</option>
@@ -70,7 +71,7 @@
     </div>
   </form>
 </dialog>
-<script src="/static/app.js?v=4"></script>
+<script src="/static/app.js?v=5"></script>
 <script src="/static/mobile.js?v=2"></script>
 </body>
 </html>

@@ -19,7 +19,16 @@ const hint = $('#hint');
 const touchUI = matchMedia('(pointer: coarse)').matches;
 const wsUrl = (p) => (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + p;
 
-function showOverlay(text) {
+let overlayTimer = null;
+
+// delay：短暫中斷時先保留最後的畫面，超過這段時間（毫秒）才蓋上訊息
+function showOverlay(text, delay = 0) {
+  clearTimeout(overlayTimer);
+  overlayTimer = null;
+  if (text && delay && overlay.hidden) {
+    overlayTimer = setTimeout(() => showOverlay(text), delay);
+    return;
+  }
   overlay.textContent = text || '';
   overlay.hidden = !text;
 }
@@ -31,10 +40,155 @@ function setPill(el, cls, title) {
 
 async function checkAuth() {
   try {
-    const r = await fetch('/api/state');
+    const r = await fetch('/api/session');
     if (r.status === 401) location.href = '/login';
   } catch { /* 伺服器暫時離線 */ }
 }
+
+// ---------- 連線 ----------
+
+const RETRY_MS = [250, 500, 1000, 2000, 3500, 5000];
+const CONNECT_TIMEOUT = 8000;
+const PROBE_TIMEOUT = 3000; // 回到前景或網路恢復時，這麼久沒有回應就換一條連線
+const WS_SESSION_ENDED = 4401; // 與 server.py 相同
+
+const links = [];
+
+// 會自動重連的 WebSocket。每秒 ping 一次：網路無聲中斷時瀏覽器可能要好幾分鐘才發現，
+// 所以 deadAfter 毫秒內沒有收到任何資料就自行放棄並重連。
+// on.up()、on.down()、on.text(obj)、on.data(ArrayBuffer)；on.background 為 true 時背景分頁也會重連
+function makeLink(path, deadAfter, on) {
+  let ws = null;
+  let wanted = false;
+  let tries = 0;
+  let timer = null;
+  let probeTimer = null;
+  let openedAt = 0;
+  let lastRx = 0;
+
+  const link = {
+    rtt: null,
+    get open() { return !!ws && ws.readyState === WebSocket.OPEN; },
+    get buffered() { return ws ? ws.bufferedAmount : 0; },
+    send(m) { if (link.open) ws.send(JSON.stringify(m)); },
+    start() {
+      wanted = true;
+      if (!ws && !timer) connect();
+    },
+    stop() {
+      wanted = false;
+      clearTimeout(timer);
+      timer = null;
+      detach();
+    },
+    // 收到有用的資料才算連線成功；只看 open 的話，一開就斷的連線會不停快速重試
+    ok() { tries = 0; },
+    reconnect() {
+      detach();
+      on.down();
+      clearTimeout(timer);
+      timer = null;
+      if (wanted) schedule();
+    },
+    // 使用者回到頁面或網路恢復：立刻重試；看似正常的連線則確認是否還活著
+    kick() {
+      if (!wanted) return;
+      if (!ws) {
+        tries = 0;
+        clearTimeout(timer);
+        timer = null;
+        connect();
+        return;
+      }
+      if (!link.open || probeTimer) return;
+      lastRx = performance.now();
+      const since = lastRx;
+      ping();
+      probeTimer = setTimeout(() => {
+        probeTimer = null;
+        if (lastRx === since) link.reconnect();
+      }, PROBE_TIMEOUT);
+    },
+    check(now) {
+      if (!ws) return;
+      if (ws.readyState === WebSocket.CONNECTING) {
+        if (now - openedAt > CONNECT_TIMEOUT) link.reconnect();
+      } else if (now - lastRx > deadAfter * 2 ** Math.min(tries, 3)) {
+        // 訊息要整則收完才看得到；極慢的網路可能是大影格還在傳，所以每次失敗都多等一些
+        link.reconnect();
+      } else {
+        ping();
+      }
+    },
+  };
+
+  function ping() {
+    link.send({ t: 'ping', id: performance.now() });
+  }
+
+  // 先解除事件再關閉：斷掉的連線可能很久以後才觸發 onclose，不能影響新的連線
+  function detach() {
+    clearTimeout(probeTimer);
+    probeTimer = null;
+    link.rtt = null;
+    if (!ws) return;
+    ws.onopen = ws.onmessage = ws.onclose = null;
+    ws.close();
+    ws = null;
+  }
+
+  function schedule() {
+    if (document.hidden && !on.background) return; // 回到前景時由 kick() 重試
+    const ms = RETRY_MS[Math.min(tries++, RETRY_MS.length - 1)];
+    timer = setTimeout(connect, ms * (0.8 + Math.random() * 0.4));
+  }
+
+  function connect() {
+    timer = null;
+    ws = new WebSocket(wsUrl(path()));
+    ws.binaryType = 'arraybuffer';
+    openedAt = lastRx = performance.now();
+    let opened = false;
+    ws.onopen = () => {
+      opened = true;
+      lastRx = performance.now();
+      if (on.up) on.up();
+      ping();
+    };
+    ws.onmessage = (ev) => {
+      lastRx = performance.now();
+      if (typeof ev.data !== 'string') {
+        on.data(ev.data);
+        return;
+      }
+      const m = JSON.parse(ev.data);
+      if (m.t === 'pong') link.rtt = performance.now() - m.id;
+      else on.text(m);
+    };
+    ws.onclose = (ev) => {
+      if (ev.code === WS_SESSION_ENDED) {
+        location.href = '/login';
+        return;
+      }
+      if (!opened) checkAuth(); // 握手被拒時瀏覽器不會告訴我們 HTTP 狀態碼
+      link.reconnect();
+    };
+  }
+
+  links.push(link);
+  return link;
+}
+
+setInterval(() => {
+  if (document.hidden) return; // 背景分頁的計時器會被節流，判斷不準
+  const now = performance.now();
+  for (const l of links) l.check(now);
+}, 1000);
+
+const kickAll = () => links.forEach((l) => l.kick());
+document.addEventListener('visibilitychange', () => { if (!document.hidden) kickAll(); });
+window.addEventListener('online', kickAll);
+window.addEventListener('pageshow', (e) => { if (e.persisted) kickAll(); });
 
 // ---------- 版面 ----------
 
@@ -52,6 +206,13 @@ let decoder = null;
 let codec = null;
 let streamCodec = 'h264';
 let waitKey = true;
+let noAv1 = false; // 此瀏覽器無法解碼 AV1，請伺服器改用 H.264
+let decodeFails = 0; // 連續解碼失敗次數，成功輸出影格後歸零
+let fedAt = 0; // 上次輸出影格後，第一個送進解碼器的時間；0 表示沒有在等
+let fed = 0;
+let lastFrameAt = 0;
+let videoTitle = '';
+let videoError = false; // 狀態燈顯示錯誤中，直到下一個影格成功解碼
 let frames = 0;
 let bytes = 0;
 
@@ -70,6 +231,35 @@ function resetDecoder() {
   decoder = null;
   codec = null;
   waitKey = true;
+  fed = fedAt = 0;
+}
+
+// 丟棄目前的解碼狀態並向伺服器要求關鍵影格
+function recoverDecoder() {
+  resetDecoder();
+  videoLink.send({ t: 'key' });
+}
+
+function decodeFailed(reason) {
+  console.warn('decoder error', reason);
+  decodeFails++;
+  if (streamCodec !== 'h264' && decodeFails >= 2 && !noAv1) {
+    // 宣稱支援但實際上解不出來：重新連線，請伺服器改用 H.264
+    noAv1 = true;
+    decodeFails = 0;
+    resetDecoder();
+    videoLink.reconnect();
+    return;
+  }
+  if (decodeFails < 3) {
+    recoverDecoder();
+    return;
+  }
+  resetDecoder();
+  videoError = true;
+  showOverlay('瀏覽器無法解碼此影像格式: ' + streamCodec);
+  setPill($('#st-video'), 'bad', '解碼失敗');
+  setTimeout(() => { if (!decoder) recoverDecoder(); }, 5000);
 }
 
 function newDecoder(c) {
@@ -83,11 +273,14 @@ function newDecoder(c) {
       ctx.drawImage(f, 0, 0);
       f.close();
       frames++;
+      fed = fedAt = decodeFails = 0;
+      lastFrameAt = performance.now();
+      canvas.classList.remove('stale');
+      videoLink.ok();
+      videoError = false;
+      if (!overlay.hidden || overlayTimer) showOverlay('');
     },
-    error: (e) => {
-      console.warn('decoder error', e);
-      resetDecoder();
-    },
+    error: (e) => { if (d === decoder) decodeFailed(e); },
   });
   d.configure({ codec: c, optimizeForLatency: true });
   return d;
@@ -99,6 +292,8 @@ function onVideoData(buf) {
   const ts = Number(new DataView(buf).getBigUint64(1));
   const data = u8.subarray(9);
   bytes += buf.byteLength;
+  // 每個影格都要回報，伺服器靠它判斷網路是否塞車
+  videoLink.send({ t: 'ack', ts });
 
   if (key) {
     const c = streamCodec === 'h264' ? avcCodec(data) : streamCodec;
@@ -108,7 +303,7 @@ function onVideoData(buf) {
         decoder = newDecoder(c);
         codec = c;
       } catch (e) {
-        showOverlay('瀏覽器無法解碼此影像格式: ' + c);
+        decodeFailed(e);
         return;
       }
     }
@@ -117,13 +312,48 @@ function onVideoData(buf) {
   if (waitKey || !decoder) return;
   if (!key && decoder.decodeQueueSize > 8) {
     waitKey = true; // 解碼跟不上，跳到下一個關鍵影格
+    videoLink.send({ t: 'key' });
     return;
   }
   decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data }));
-  if (!overlay.hidden) showOverlay('');
+  fed++;
+  if (!fedAt) fedAt = performance.now();
 }
 
-function connectVideo() {
+const videoLink = makeLink(() => '/ws/video' + (noAv1 ? '?av1=0' : ''), 10000, {
+  data: onVideoData,
+  up() {
+    if (videoPaused) videoLink.send({ t: 'pause' }); // 背景分頁換了新連線，伺服器不知道要暫停
+  },
+  text(m) {
+    if (m.t === 'probe') {
+      videoLink.send(m);
+    } else if (m.t === 'info') {
+      videoError = false;
+      resetDecoder();
+      streamCodec = m.codec || 'h264';
+      videoTitle = `${m.width}x${m.height}@${m.fps} · ${m.encoder}`;
+      showOverlay('等待畫面…', 1500);
+      setPill($('#st-video'), 'ok', videoTitle);
+    } else if (m.t === 'error') {
+      videoError = true;
+      showOverlay('影像擷取錯誤：\n' + m.msg);
+      setPill($('#st-video'), 'bad', m.msg);
+    } else if (m.t === 'flow' && !videoError) {
+      const slow = m.q > 100 || m.skips > 0;
+      setPill($('#st-video'), slow ? 'warn' : 'ok', `${videoTitle} · ${m.rate / 1000} Mbps`
+        + (slow ? `\n網路壅塞：排隊延遲 ${m.q} ms${m.skips ? '，已略過部分影格' : ''}` : ''));
+    }
+  },
+  down() {
+    resetDecoder();
+    canvas.classList.add('stale');
+    setPill($('#st-video'), 'bad', '連線中斷');
+    showOverlay('影像連線中斷，重新連線中…', 1500);
+  },
+});
+
+async function startVideo() {
   if (!('VideoDecoder' in window)) {
     showOverlay(window.isSecureContext
       ? '此瀏覽器不支援 WebCodecs，請使用新版 Chrome / Edge / Firefox / Safari'
@@ -131,36 +361,47 @@ function connectVideo() {
     setPill($('#st-video'), 'bad');
     return;
   }
-  const ws = new WebSocket(wsUrl('/ws/video'));
-  ws.binaryType = 'arraybuffer';
-  showOverlay('連線中…');
-  ws.onmessage = (ev) => {
-    if (typeof ev.data !== 'string') {
-      onVideoData(ev.data);
-      return;
-    }
-    const m = JSON.parse(ev.data);
-    if (m.t === 'info') {
-      resetDecoder();
-      streamCodec = m.codec || 'h264';
-      showOverlay('等待畫面…');
-      setPill($('#st-video'), 'ok', `${m.width}x${m.height}@${m.fps} · ${m.encoder}`);
-    } else if (m.t === 'error') {
-      showOverlay('影像擷取錯誤：\n' + m.msg);
-      setPill($('#st-video'), 'bad', m.msg);
-    }
-  };
-  ws.onclose = () => {
-    resetDecoder();
-    setPill($('#st-video'), 'bad');
-    showOverlay('影像連線中斷，重新連線中…');
-    checkAuth();
-    setTimeout(connectVideo, 2000);
-  };
+  try {
+    noAv1 = !(await VideoDecoder.isConfigSupported({ codec: 'av01.0.08M.08', optimizeForLatency: true })).supported;
+  } catch {
+    noAv1 = true;
+  }
+  videoLink.start();
 }
 
+// 畫面停住時的偵測：有資料卻解不出來就重建解碼器；完全沒有資料則標示畫面已過時
 setInterval(() => {
-  $('#stats').textContent = `${frames} fps · ${(bytes * 8 / 1e6).toFixed(1)} Mbps`;
+  if (document.hidden || !videoLink.open) return;
+  const now = performance.now();
+  if (fedAt && fed >= 10 && now - fedAt > 3000) decodeFailed('沒有輸出影格');
+  if (lastFrameAt && now - lastFrameAt > 2000) canvas.classList.add('stale');
+}, 1000);
+
+// 分頁切到背景一陣子後暫停影像，省下頻寬與編碼器；鍵盤滑鼠連線與聲音不受影響
+const HIDDEN_PAUSE = 10000;
+let pauseTimer = null;
+let videoPaused = false;
+function updatePause() {
+  clearTimeout(pauseTimer);
+  if (document.hidden) {
+    pauseTimer = setTimeout(() => {
+      videoPaused = true;
+      videoLink.send({ t: 'pause' });
+    }, HIDDEN_PAUSE);
+    return;
+  }
+  fed = fedAt = 0;
+  if (videoPaused) {
+    videoPaused = false;
+    waitKey = true;
+    videoLink.send({ t: 'resume' });
+  }
+}
+document.addEventListener('visibilitychange', updatePause);
+
+setInterval(() => {
+  const rtt = hidLink.rtt === null ? '' : ` · ${Math.round(hidLink.rtt)} ms`;
+  $('#stats').textContent = `${frames} fps · ${(bytes * 8 / 1e6).toFixed(1)} Mbps${rtt}`;
   frames = 0;
   bytes = 0;
 }, 1000);
@@ -174,7 +415,6 @@ let audioOn = false;
 let actx = null;
 let gain = null;
 let adec = null;
-let aws = null;
 let nextTime = 0;
 
 function playAudio(ad) {
@@ -204,25 +444,20 @@ function newAudioDecoder() {
   return d;
 }
 
-function connectAudio() {
-  if (!audioOn) return;
-  const ws = aws = new WebSocket(wsUrl('/ws/audio'));
-  ws.binaryType = 'arraybuffer';
-  ws.onmessage = (ev) => {
-    if (typeof ev.data === 'string') {
-      const m = JSON.parse(ev.data);
-      if (m.t === 'error') flashHint('音訊錯誤：' + m.msg);
-      return;
-    }
+const audioLink = makeLink(() => '/ws/audio', 5000, {
+  background: true,
+  text(m) {
+    if (m.t === 'error') flashHint('音訊錯誤：' + m.msg);
+  },
+  data(buf) {
+    audioLink.ok();
     if (!adec || adec.state !== 'configured') return;
     if (adec.decodeQueueSize > 10) return;
-    const ts = Number(new DataView(ev.data).getBigUint64(1));
-    adec.decode(new EncodedAudioChunk({ type: 'key', timestamp: ts, data: new Uint8Array(ev.data, 9) }));
-  };
-  ws.onclose = () => {
-    if (aws === ws && audioOn) setTimeout(connectAudio, 2000);
-  };
-}
+    const ts = Number(new DataView(buf).getBigUint64(1));
+    adec.decode(new EncodedAudioChunk({ type: 'key', timestamp: ts, data: new Uint8Array(buf, 9) }));
+  },
+  down() {},
+});
 
 function setAudio(on) {
   if (on && !('AudioDecoder' in window)) {
@@ -244,11 +479,9 @@ function setAudio(on) {
     }
     actx.resume();
     if (!adec) adec = newAudioDecoder();
-    if (!aws) connectAudio();
+    audioLink.start();
   } else {
-    const ws = aws;
-    aws = null;
-    if (ws) ws.close();
+    audioLink.stop();
     if (adec && adec.state !== 'closed') adec.close();
     adec = null;
     if (actx) actx.suspend();
@@ -425,10 +658,40 @@ $('#btn-mic').addEventListener('click', () => (mic ? stopMic() : startMic()));
 
 // ---------- HID ----------
 
-let hws = null;
+let hidWasDown = false;
+
+const hidLink = makeLink(() => '/ws/hid', 4000, {
+  up() {
+    // 輸入連線斷過表示網路也斷過，影像連線可能還沒發現
+    if (hidWasDown) videoLink.kick();
+    hidWasDown = false;
+  },
+  text(m) {
+    hidLink.ok();
+    if (m.t === 'status') renderStatus(m);
+    else if (m.t === 'released') inputReleased();
+    else if (m.t === 'typed' && m.skipped) flashHint(`有 ${m.skipped} 個非 ASCII 字元無法輸入，已略過`);
+  },
+  down() {
+    hidWasDown = true;
+    inputReleased();
+    renderStatus(null);
+  },
+});
+
+// 斷線或太久沒有回應時，伺服器會放開這個連線按住的按鍵；同步本機狀態
+function inputReleased() {
+  pressed.clear();
+  buttons = 0;
+  pendingAbs = null;
+  relX = relY = 0;
+  document.dispatchEvent(new Event('webkvm:release'));
+}
 
 function send(m) {
-  if (hws && hws.readyState === WebSocket.OPEN) hws.send(JSON.stringify(m));
+  // 還沒送出的滑鼠移動要排在按鍵與滾輪之前，否則會作用在舊的位置
+  if (m.t !== 'ma' && m.t !== 'mr') flushMouse();
+  hidLink.send(m);
 }
 
 function renderStatus(s) {
@@ -445,21 +708,6 @@ function renderStatus(s) {
 }
 
 let jiggleOn = false;
-
-function connectHid() {
-  hws = new WebSocket(wsUrl('/ws/hid'));
-  hws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data);
-    if (m.t === 'status') renderStatus(m);
-    else if (m.t === 'typed' && m.skipped) flashHint(`有 ${m.skipped} 個非 ASCII 字元無法輸入，已略過`);
-  };
-  hws.onclose = () => {
-    document.dispatchEvent(new Event('webkvm:release')); // 斷線時伺服器會放開所有按鍵
-    renderStatus(null);
-    checkAuth();
-    setTimeout(connectHid, 2000);
-  };
-}
 
 // KeyboardEvent.code → USB HID usage
 const KEYMAP = (() => {
@@ -509,10 +757,11 @@ canvas.addEventListener('keyup', (e) => {
   send({ t: 'ku', c: u });
 });
 
-function releaseAll() {
+// all：連同其他瀏覽器按住的按鍵一起放開
+function releaseAll(all = false) {
   pressed.clear();
   buttons = 0;
-  send({ t: 'release' });
+  send({ t: 'release', all });
   document.dispatchEvent(new Event('webkvm:release'));
 }
 
@@ -560,10 +809,16 @@ function flushMouse() {
   }
 }
 
+// 網路塞住時不要堆積移動，等前一筆送出後只送最新的位置（相對移動則累加）
+function pumpMouse() {
+  if (hidLink.open && hidLink.buffered > 0) requestAnimationFrame(pumpMouse);
+  else flushMouse();
+}
+
 function scheduleMouse() {
   if (!rafQueued) {
     rafQueued = true;
-    requestAnimationFrame(flushMouse);
+    requestAnimationFrame(pumpMouse);
   }
 }
 
@@ -682,6 +937,7 @@ function flashHint(text) {
 // ---------- 工具列 ----------
 
 let state = null;
+let autoRate = false;
 
 async function loadState() {
   const r = await fetch('/api/state');
@@ -708,6 +964,8 @@ async function loadState() {
   const br = $('#sel-bitrate');
   if (![...br.options].some((o) => +o.value === v.bitrate)) br.add(new Option(`${v.bitrate / 1000} Mbps`, v.bitrate));
   br.value = v.bitrate;
+  autoRate = v.auto_bitrate;
+  $('#btn-auto').setAttribute('aria-pressed', String(autoRate));
   renderStatus(state.hid);
 
   const mb = $('#btn-mic');
@@ -723,6 +981,7 @@ async function applyVideo() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       device: $('#sel-device').value, width, height, fps: +fps, bitrate: +$('#sel-bitrate').value,
+      auto_bitrate: autoRate,
     }),
   });
   if (!r.ok) flashHint('設定失敗：' + await r.text());
@@ -735,6 +994,10 @@ $('#sel-device').addEventListener('change', async () => {
 });
 $('#sel-mode').addEventListener('change', applyVideo);
 $('#sel-bitrate').addEventListener('change', applyVideo);
+$('#btn-auto').addEventListener('click', () => {
+  autoRate = !autoRate;
+  applyVideo();
+});
 
 $('#sel-mouse').addEventListener('change', (e) => {
   mouseMode = e.target.value;
@@ -750,7 +1013,7 @@ $('#btn-cad').addEventListener('click', () => {
 });
 
 $('#btn-release').addEventListener('click', () => {
-  releaseAll();
+  releaseAll(true);
   canvas.focus();
 });
 
@@ -791,5 +1054,6 @@ fit();
 showHint();
 loadState().catch(() => {});
 restoreAudioOnGesture();
-connectVideo();
-connectHid();
+startVideo();
+updatePause(); // 可能一開始就在背景分頁中開啟
+hidLink.start();

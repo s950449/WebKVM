@@ -83,12 +83,13 @@ class CH9329:
                         "jiggle": bool(jiggle),
                         "jiggle_interval": max(JIGGLE_MIN, min(JIGGLE_MAX, int(jiggle_interval)))}
         # 以下狀態只會在 asyncio 執行緒上存取
-        self._held = []  # 按住的鍵 (usage, owner)，依按下順序
+        self._held = []  # 按住的鍵 (usage, owner, source)，依按下順序
         self._buttons = 0
         self._pos = (ABS_MAX // 2, ABS_MAX // 2)
         self._abs = True
         self._mouse_src = None  # 目前的位置與按鍵狀態是由哪個 owner 設定的
-        self._owner = None
+        self._mouse_conn = None  # 同上，但記的是 source
+        self._owner = self._source = None
         self._last_input = time.monotonic()
         self._thread = threading.Thread(target=self._run, name="ch9329", daemon=True)
 
@@ -123,13 +124,14 @@ class CH9329:
         return own * 10 >= limit or total >= 2 * limit
 
     @contextlib.contextmanager
-    def owned_by(self, owner):
-        """區塊內送出的輸入都標記為 owner 所有，之後可用 discard(owner) 清掉。區塊內不可 await。"""
-        self._owner = owner
+    def owned_by(self, owner, source=None):
+        """區塊內送出的輸入都標記為 owner 所有，之後可用 discard(owner) 清掉；按住的鍵另外記在 source
+        （同一 owner 的其中一條連線，省略時即 owner）名下，可用 release_owned(source) 放開。區塊內不可 await。"""
+        self._owner, self._source = owner, owner if source is None else source
         try:
             yield
         finally:
-            self._owner = None
+            self._owner = self._source = None
 
     def discard(self, owner):
         """丟棄 owner 尚未送出的輸入，其他人的保留。
@@ -187,7 +189,7 @@ class CH9329:
             self._held = [h for h in self._held if h[0] != usage]
         elif all(h[0] != usage for h in self._held) and (
                 0xE0 <= usage <= 0xE7 or sum(not 0xE0 <= h[0] <= 0xE7 for h in self._held) < 6):
-            self._held.append((usage, self._owner))
+            self._held.append((usage, self._owner, self._source))
         self._send_held()
 
     def combo(self, usages):
@@ -221,11 +223,15 @@ class CH9329:
         self._send_held()
         return skipped
 
-    def release_owned(self, owner):
-        """放開 owner 按住的鍵與滑鼠鍵，不影響其他人按住的。"""
-        self._held = [h for h in self._held if h[1] != owner]
+    def holding(self, source):
+        """source 是否正按著任何按鍵或滑鼠鍵。"""
+        return any(h[2] == source for h in self._held) or bool(self._buttons and self._mouse_conn == source)
+
+    def release_owned(self, source):
+        """放開 source 按住的鍵與滑鼠鍵，不影響其他連線按住的。"""
+        self._held = [h for h in self._held if h[2] != source]
         self._send_held()
-        if self._mouse_src == owner:
+        if self._mouse_conn == source:
             self._release_buttons()
 
     def release_all(self):
@@ -243,6 +249,7 @@ class CH9329:
 
     def mouse_abs(self, x, y, buttons, wheel=0):
         self._mouse_abs(x, y, buttons, wheel, self._owner)
+        self._mouse_conn = self._source
 
     def _mouse_abs(self, x, y, buttons, wheel, src):
         x = max(0, min(ABS_MAX, int(x)))
@@ -257,6 +264,7 @@ class CH9329:
 
     def mouse_rel(self, dx, dy, buttons, wheel=0):
         self._mouse_rel(dx, dy, buttons, wheel, self._owner)
+        self._mouse_conn = self._source
 
     def _mouse_rel(self, dx, dy, buttons, wheel, src):
         dx = max(-MAX_REL, min(MAX_REL, int(dx)))
@@ -318,7 +326,7 @@ class CH9329:
     @staticmethod
     def _kb_report(held):
         mods, keys = 0, []
-        for usage, _ in held:
+        for usage, *_ in held:
             if 0xE0 <= usage <= 0xE7:
                 mods |= 1 << (usage - 0xE0)
             else:
