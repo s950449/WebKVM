@@ -26,7 +26,9 @@ COOKIE = "webkvm_session"
 PUBLIC_PATHS = ("/login",)
 NO_CACHE = {"Cache-Control": "no-store"}
 # 禁止被任何頁面以框架嵌入：同站的其他來源嵌入時 Cookie 照樣送出，可誘騙操作者把點擊與按鍵送到被控端
-NO_FRAMING = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY"}
+NO_FRAMING = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY",
+              # 以 window.open 開啟本站的其他來源拿不到視窗的控制權，無法之後再切換網址或焦點
+              "Cross-Origin-Opener-Policy": "same-origin"}
 BODY_TIMEOUT = 15  # 秒；讀取請求內容的時限
 WS_SESSION_ENDED = 4401  # WebSocket 關閉代碼：session 已登出或到期
 MAX_ANON_CONNECTIONS = 256  # 尚未出示有效 session 的連線上限，超過時關閉其中最舊的

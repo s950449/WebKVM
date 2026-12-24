@@ -40,6 +40,7 @@ def test_responses_deny_framing(tmp_path, path, logged_in, status):
             assert r.status == status
             assert r.headers.getall("Content-Security-Policy") == ["frame-ancestors 'none'"]
             assert r.headers.getall("X-Frame-Options") == ["DENY"]
+            assert r.headers["Cross-Origin-Opener-Policy"] == "same-origin"
             if status == 200 and not path.startswith("/static/"):
                 assert r.headers["Cache-Control"] == "no-store"
 

@@ -1,6 +1,16 @@
 'use strict';
 
 const $ = (s) => document.querySelector(s);
+
+// 別的網頁可用 window.open('…/#screen') 讓畫面一開啟就取得焦點，再誘騙使用者打字送到被控端。
+// 本頁不使用網址片段，所以一律清掉，並取消它造成的焦點；要先點一下畫面才會開始送出按鍵
+function dropFragment() {
+  if (!location.hash) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  if (document.activeElement) document.activeElement.blur();
+}
+dropFragment();
+window.addEventListener('hashchange', dropFragment);
 const canvas = $('#screen');
 const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const overlay = $('#overlay');
