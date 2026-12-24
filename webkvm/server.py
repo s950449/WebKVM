@@ -209,6 +209,9 @@ async def api_video(request):
     if modes and not any(m["width"] == width and m["height"] == height and fps in m["fps"] for m in modes):
         raise web.HTTPBadRequest(text="裝置不支援此 YUYV 解析度/更新率")
 
+    # 等待請求內容與裝置查詢期間 session 可能已登出或到期；此後到套用完成之間不可再有 await
+    if not app[K_SESSIONS].valid(request.cookies.get(COOKIE)):
+        raise web.HTTPUnauthorized()
     c = video.cfg
     c.device, c.width, c.height, c.fps, c.bitrate = device, width, height, fps, bitrate
     config.save_state(app[K_CFG], app[K_DATA])

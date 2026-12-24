@@ -1,5 +1,9 @@
 import asyncio
+import builtins
 import contextlib
+import io
+import json
+import socket
 import time
 from unittest import mock
 
@@ -77,6 +81,67 @@ def test_session_end_closes_socket(tmp_path, monkeypatch, path, how):
         assert token not in sessions._watchers
 
     _run(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("how", ["logout", "expiry", None])
+def test_video_post_held_past_session_end(tmp_path, monkeypatch, how):
+    """標頭在 session 有效時送達、內容在 session 結束後才送完的 POST 不得變更設定。"""
+    unexpected = []
+    connect = socket.socket.connect
+
+    def loopback_only(sock, address):
+        if address[0] != "127.0.0.1":
+            unexpected.append(address)
+            raise AssertionError(f"unexpected connect: {address!r}")
+        return connect(sock, address)
+
+    def refuse_open(*args, **kwargs):
+        unexpected.append(args)
+        raise AssertionError(f"unexpected open: {args!r}")
+
+    save, restart = mock.Mock(), mock.Mock()
+    monkeypatch.setattr(server.config, "save_state", save)
+    monkeypatch.setattr(server.VideoPipeline, "restart", restart)
+    monkeypatch.setattr(server, "list_devices", lambda: [])
+    monkeypatch.setattr(server, "list_modes", lambda dev: [])
+
+    async def scenario(app, client):
+        monkeypatch.setattr(socket.socket, "connect", loopback_only)
+        monkeypatch.setattr(builtins, "open", refuse_open)
+        monkeypatch.setattr(io, "open", refuse_open)
+        sessions, cfg = app[server.K_SESSIONS], app[server.K_CFG].video
+        token = sessions.create()
+        before = (cfg.device, cfg.width, cfg.height, cfg.fps, cfg.bitrate)
+        payload = json.dumps({"device": "auto", "width": 640, "height": 480, "fps": 30, "bitrate": 900}).encode()
+        finish = asyncio.Event()
+
+        async def body():
+            yield payload[:-1]
+            await finish.wait()
+            yield payload[-1:]
+
+        with mock.patch.object(sessions, "valid", wraps=sessions.valid) as valid:
+            post = asyncio.create_task(client.post("/api/video", data=body(), headers=_cookie(token)))
+            await _until(lambda: valid.called)  # 已通過 auth_middleware，正在等內容
+        if how == "logout":
+            r = await client.post("/logout", headers=_cookie(token), allow_redirects=False)
+            assert r.status == 302
+        elif how == "expiry":
+            sessions._tokens[token] = time.time() - 1
+        finish.set()
+        status = (await post).status
+        after = (cfg.device, cfg.width, cfg.height, cfg.fps, cfg.bitrate)
+        if how is None:
+            assert (status, after) == (200, ("auto", 640, 480, 30, 900))
+            save.assert_called_once()
+            restart.assert_called_once()
+        else:
+            assert (status, after) == (401, before)
+            save.assert_not_called()
+            restart.assert_not_called()
+
+    _run(tmp_path, monkeypatch, scenario)
+    assert not unexpected
 
 
 def test_pings_do_not_keep_stream_open(tmp_path, monkeypatch):
