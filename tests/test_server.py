@@ -156,3 +156,40 @@ def test_cookie_secure_opt_out_ignored_with_tls(monkeypatch, tmp_path):
     cfg = config.Config()
     cfg.server.secure_cookie = False
     assert _run(monkeypatch, tmp_path, cfg) is True
+
+
+@pytest.mark.parametrize("tls, secure_cookie, origin, allowed", [
+    (True, True, "https://kvm:8443", True),
+    (True, True, "http://kvm:8443", False),
+    (True, False, "http://kvm:8443", False),
+    (True, True, "http://localhost:8443", False),
+    (True, True, "https://other:8443", False),
+    (True, True, "null", False),
+    (True, True, None, True),
+    (False, True, "https://kvm:8443", True),
+    (False, True, "http://kvm:8443", False),
+    (False, True, "http://localhost:8443", True),
+    (False, True, "http://127.0.0.1:8443", True),
+    (False, True, "http://[::1]:8443", True),
+    (False, False, "http://kvm:8443", True),
+    (False, False, "http://other:8443", False),
+    (False, True, "http://app.localhost:8443", True),
+    (False, True, "http://[", False),
+])
+def test_same_origin_checks_scheme(tls, secure_cookie, origin, allowed):
+    app = web.Application()
+    cfg = app[server.K_CFG] = config.Config()
+    cfg.server.tls, cfg.server.secure_cookie = tls, secure_cookie
+    host = "kvm:8443"
+    if origin and ("localhost" in origin or "127.0.0.1" in origin or "::1" in origin):
+        host = origin.split("//")[1]
+    headers = {"Host": host, **({"Origin": origin} if origin else {})}
+    assert server._same_origin(make_mocked_request("GET", "/ws/hid", headers=headers, app=app)) is allowed
+
+
+def test_origin_without_hostname_is_refused():
+    app = web.Application()
+    app[server.K_CFG] = config.Config()
+    app[server.K_CFG].server.tls = False
+    request = make_mocked_request("GET", "/ws/hid", headers={"Host": ":80", "Origin": "http://:80"}, app=app)
+    assert not server._same_origin(request)
